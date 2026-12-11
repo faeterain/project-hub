@@ -173,6 +173,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-store")
+            cors = preview.cors_for(cache_dir, rel_name)
+            if cors is not None:
+                self.send_header("Access-Control-Allow-Origin", cors)
             csp = preview.csp_for(self.headers.get("Host", ""), ticket, rel_name)
             if csp is not None:
                 self.send_header("Content-Security-Policy", csp)
@@ -272,7 +275,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             try:
                 cache_dir, kind, name = preview.build_preview(
-                    home, fp, quicklook=self.server.quicklook, to_png=self.server.to_png
+                    home, fp, quicklook=self.server.quicklook, to_png=self.server.to_png,
+                    fallback=body.get("fallback") is True,
                 )
             except preview.UnsupportedTypeError:
                 self._send_json(415, {"error": "Chưa xem được loại file này"})

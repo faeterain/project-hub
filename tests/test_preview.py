@@ -140,8 +140,8 @@ class PreviewTests(unittest.TestCase):
         conn.close()
         return resp.status, hdrs, raw
 
-    def _view(self, path: Path):
-        status, _, raw = self._raw_req("POST", "/api/view", {"path": str(path)})
+    def _view(self, path: Path, **extra):
+        status, _, raw = self._raw_req("POST", "/api/view", {"path": str(path), **extra})
         return status, json.loads(raw.decode("utf-8"))
 
     def test_each_kind_and_headers(self):
@@ -153,7 +153,6 @@ class PreviewTests(unittest.TestCase):
             ("png", "image", "image.png", False, False),
             ("docx", "office", "Preview.html", True, False),
             ("xlsx", "office", "Preview.html", True, False),
-            ("pptx", "office", "Preview.html", True, False),
         ]
         for key, kind, name, has_csp, is_md in expected:
             st, body = self._view(self.files[key])
@@ -220,7 +219,7 @@ class PreviewTests(unittest.TestCase):
 
     def test_pptx_rewrites_attachments_and_tolerates_single_failure(self):
         self.png_fail_name = "Attachment2.pdf"
-        st, body = self._view(self.files["pptx"])
+        st, body = self._view(self.files["pptx"], fallback=True)
         self.assertEqual(st, 200)
         _, _, html_raw = self._raw_req("GET", body["url"], token=None)
         html_txt = html_raw.decode("utf-8")
@@ -232,6 +231,50 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(cst, 200)
         self.assertIn("text/css", chdrs["content-type"])
         self.assertRegex(css_raw.decode("utf-8"), r"\.preview-[^)]+\.png")
+
+    def test_pptx_opens_as_slides_with_narrow_permissions(self):
+        st, body = self._view(self.files["pptx"])
+        self.assertEqual(st, 200)
+        self.assertEqual(body["kind"], "slides")
+        self.assertTrue(body["url"].endswith("/slides.html"), body)
+        self.assertEqual(self.ql_calls, [])
+
+        base = body["url"].rsplit("/", 1)[0]
+        prefix = f"http://127.0.0.1:{self.port}{base}/"
+        _, page_headers, _ = self._raw_req("GET", body["url"], token=None)
+        csp = page_headers["content-security-policy"]
+        self.assertTrue(csp.startswith("sandbox allow-scripts;"), csp)
+        self.assertIn(f"connect-src {prefix}deck.pptx;", csp)
+        self.assertIn(f"img-src {prefix} data: blob:;", csp)
+        self.assertIn(f"font-src {prefix} data: blob:;", csp)
+        self.assertNotIn("access-control-allow-origin", page_headers)
+
+        _, deck_headers, deck = self._raw_req("GET", f"{base}/deck.pptx", token=None)
+        self.assertEqual(deck, b"pptx-bytes")
+        self.assertEqual(deck_headers.get("access-control-allow-origin"), "null")
+        lib_status, lib_headers, _ = self._raw_req("GET", f"{base}/pptx-renderer.js", token=None)
+        self.assertEqual(lib_status, 200)
+        self.assertEqual(lib_headers.get("access-control-allow-origin"), "null")
+        self.assertIn("javascript", lib_headers["content-type"])
+
+    def test_other_kinds_get_no_cors_and_no_blob(self):
+        for key in ("md", "html", "csv", "pdf", "png", "docx"):
+            _, body = self._view(self.files[key])
+            _, headers, _ = self._raw_req("GET", body["url"], token=None)
+            self.assertNotIn("access-control-allow-origin", headers, key)
+            self.assertNotIn("blob:", headers.get("content-security-policy", ""), key)
+
+    def test_slides_and_fallback_for_one_file_both_work(self):
+        st1, slides = self._view(self.files["pptx"])
+        st2, quick = self._view(self.files["pptx"], fallback=True)
+        st3, again = self._view(self.files["pptx"])
+        self.assertEqual((st1, st2, st3), (200, 200, 200))
+        self.assertEqual((slides["kind"], quick["kind"], again["kind"]), ("slides", "office", "slides"))
+        self.assertTrue(quick["url"].endswith("/Preview.html"), quick)
+
+    def test_fallback_failure_reports_500(self):
+        self.ql_mode = "empty"
+        self.assertEqual(self._view(self.files["pptx"], fallback=True)[0], 500)
 
     def test_view_security_traversal_unknown_symlink_and_host(self):
         st, body = self._view(self.files["html"])

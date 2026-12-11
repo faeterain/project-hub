@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+/* Windows fonts that macOS lacks. Without these Vietnamese marks fall back to a CJK font and break. */
+@font-face{font-family:'Segoe UI';font-weight:400;src:local('Helvetica Neue')}
+@font-face{font-family:'Segoe UI';font-weight:700;src:local('Helvetica Neue Bold')}
+@font-face{font-family:'Microsoft YaHei';font-weight:400;src:local('Helvetica Neue')}
+@font-face{font-family:'Microsoft YaHei';font-weight:700;src:local('Helvetica Neue Bold')}
+html,body{margin:0;height:100%;background:#121211}
+#deck{height:100%;overflow:auto}
+</style>
+</head>
+<body>
+<div id="deck" tabindex="0" aria-label="Các slide"></div>
+<script type="module">
+const say = state => parent.postMessage({pptx: state}, "*");
+try {
+  const {PptxViewer, RECOMMENDED_ZIP_LIMITS} = await import("./pptx-renderer.js");
+  const res = await fetch("./deck.pptx");
+  if (!res.ok) throw new Error("deck " + res.status);
+  const deck = document.getElementById("deck");
+  const viewer = await PptxViewer.open(await res.arrayBuffer(), deck, {
+    renderMode: "list",
+    scrollContainer: deck,
+    listOptions: {windowed: true, initialSlides: 2, batchSize: 2},
+    lazySlides: true,
+    lazyMedia: true,
+    zipLimits: RECOMMENDED_ZIP_LIMITS,
+    externalMedia: "block",
+    pdfjs: false
+  });
+  if (!viewer.slideCount) throw new Error("no slides");
+  say("ok");
+} catch (e) {
+  console.warn(e);
+  say("failed");
+}
+</script>
+</body>
+</html>

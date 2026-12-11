@@ -22,7 +22,7 @@ MAX_PNG_WORKERS = 8
 PREVIEW_TYPES = {
     ".docx": ("office", "Preview.html"),
     ".xlsx": ("office", "Preview.html"),
-    ".pptx": ("office", "Preview.html"),
+    ".pptx": ("slides", "slides.html"),
     ".md": ("markdown", "markdown.html"),
     ".html": ("html", "page.html"),
     ".csv": ("text", "text.html"),
@@ -42,7 +42,12 @@ CONTENT_TYPES = {
 }
 
 NO_CSP_EXTS = {".pdf", ".png", ".jpg", ".gif"}
-_VENDOR_MD = Path(__file__).resolve().parent / "vendor" / "markdown-it.min.js"
+_ROOT = Path(__file__).resolve().parent
+_VENDOR_MD = _ROOT / "vendor" / "markdown-it.min.js"
+_SLIDES_PAGE = _ROOT / "slides.html"
+_SLIDES_LIB = _ROOT / "vendor" / "pptx-renderer" / "pptx-renderer.js"
+# the only files a slides page loads with fetch/import, which need CORS from its sandboxed (null) origin
+_SLIDES_CORS = {"pptx-renderer.js", "deck.pptx"}
 _LOCKS_GUARD = threading.Lock()
 _KEY_LOCKS: dict[str, threading.Lock] = {}
 
@@ -233,13 +238,18 @@ def _lock_for(cache_dir: Path) -> threading.Lock:
         return lock
 
 
-def build_preview(home: Path, fp: str, quicklook=None, to_png=None) -> tuple[Path, str, str]:
-    """Return (cache_dir, kind, entry_name) for fp, converting and caching atomically."""
+def build_preview(home: Path, fp: str, quicklook=None, to_png=None, fallback=False) -> tuple[Path, str, str]:
+    """Return (cache_dir, kind, entry_name) for fp, converting and caching atomically.
+
+    fallback swaps the slides view of a pptx for the Quick Look one.
+    """
     ext = Path(fp).suffix.lower()
     spec = PREVIEW_TYPES.get(ext)
     if spec is None:
         raise UnsupportedTypeError(ext)
     kind, name = spec
+    if fallback and kind == "slides":
+        kind, name = "office", "Preview.html"
 
     src_path = Path(fp)
     try:
@@ -249,7 +259,7 @@ def build_preview(home: Path, fp: str, quicklook=None, to_png=None) -> tuple[Pat
     if st.st_size > MAX_FILE_BYTES:
         raise FileTooLargeError(fp)
 
-    raw_key = f"{fp}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
+    raw_key = f"{fp}|{st.st_mtime_ns}|{st.st_size}|{kind}".encode("utf-8")
     key = hashlib.sha256(raw_key).hexdigest()[:32]
     preview_root = store.data_dir(home) / "preview"
     cache_dir = preview_root / key
@@ -266,6 +276,10 @@ def build_preview(home: Path, fp: str, quicklook=None, to_png=None) -> tuple[Pat
         try:
             if kind == "office":
                 _build_office(src_path, stage_dir, preview_root, key, ql_fn, png_fn)
+            elif kind == "slides":
+                shutil.copyfile(src_path, stage_dir / "deck.pptx")
+                shutil.copyfile(_SLIDES_LIB, stage_dir / "pptx-renderer.js")
+                shutil.copyfile(_SLIDES_PAGE, stage_dir / name)
             elif kind == "markdown":
                 (stage_dir / name).write_text(_render_markdown_html(src_path), encoding="utf-8")
             elif kind == "text":
@@ -319,6 +333,13 @@ def content_type_for(rel_name: str) -> str:
     return CONTENT_TYPES.get(Path(rel_name).suffix.lower(), "application/octet-stream")
 
 
+def cors_for(cache_dir: Path, rel_name: str) -> str | None:
+    """Return the Access-Control-Allow-Origin value, only for what a slides page has to load."""
+    if rel_name in _SLIDES_CORS and (cache_dir / "slides.html").is_file():
+        return "null"
+    return None
+
+
 def csp_for(host: str, ticket: str, rel_name: str) -> str | None:
     """Return the Content-Security-Policy header value, or None for pdf/raster images."""
     if Path(rel_name).suffix.lower() in NO_CSP_EXTS:
@@ -329,8 +350,11 @@ def csp_for(host: str, ticket: str, rel_name: str) -> str | None:
         if rel_name == "markdown.html"
         else "sandbox allow-scripts"
     )
+    slides = rel_name == "slides.html"
+    blob = " blob:" if slides else ""
+    connect = f"{prefix}deck.pptx" if slides else "'none'"
     return (
         f"{sandbox}; default-src 'none'; script-src {prefix} 'unsafe-inline'; "
-        f"style-src {prefix} 'unsafe-inline'; img-src {prefix} data:; font-src {prefix} data:; "
-        f"frame-src {prefix}; connect-src 'none'; form-action 'none'; base-uri 'none'"
+        f"style-src {prefix} 'unsafe-inline'; img-src {prefix} data:{blob}; font-src {prefix} data:{blob}; "
+        f"frame-src {prefix}; connect-src {connect}; form-action 'none'; base-uri 'none'"
     )
