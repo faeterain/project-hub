@@ -21,9 +21,6 @@ class ClaudeScan(unittest.TestCase):
         self.assertEqual(s["urls"][0]["url"], "https://github.com/obra/superpowers")
         self.assertTrue(s["files"][0]["at"])
 
-    def test_sub_agent_has_parent(self):
-        s = next(s for s in scan.scan_claude(self.home, {}) if s["sub"])
-        self.assertEqual((s["parent"], s["title"]), ("aaa", "Tra cứu repo"))
 
     def test_cut_off_last_line_is_skipped(self):
         log = self.home / ".claude/projects/p/aaa.jsonl"
@@ -34,8 +31,9 @@ class ClaudeScan(unittest.TestCase):
         sessions, warnings = scan.scan_all(self.home)
         self.assertEqual({s["tool"] for s in sessions}, {"Claude", "Codex", "agy"})
         self.assertEqual(warnings, [])
-        child = next(s for s in sessions if s["id"] == "codex-child")
-        self.assertEqual((child["sub"], child["parent"]), (True, "codex-main"))
+        ids = {s["id"] for s in sessions}
+        self.assertNotIn("codex-child", ids)
+        self.assertNotIn("agent-sub1", ids)
         self.assertEqual(sum(s["id"] == "agy-1" for s in sessions), 1)
 
     def test_broken_source_does_not_hide_the_others(self):

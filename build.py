@@ -77,13 +77,6 @@ def build_data(home: Path) -> dict:
         s["id"]: rules.project_for(s, home, choices, tree)
         for s in raw_sessions
     }
-    for s in raw_sessions:
-        sid = s["id"]
-        if s["sub"] and sid not in choices and sid not in tree and assigned[sid] == rules.UNKNOWN:
-            parent = s.get("parent", "")
-            if parent in assigned and assigned[parent] != rules.UNKNOWN:
-                assigned[sid] = assigned[parent]
-
     edited: dict[str, str] = {}
     for s in raw_sessions:
         for f in s["files"]:

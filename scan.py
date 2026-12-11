@@ -171,7 +171,7 @@ def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
 
 
 def scan_claude(home: Path, cache: dict) -> list[dict]:
-    """Scan Claude Code main and sub-agent logs under home."""
+    """Scan Claude Code session logs under home."""
     projects_dir = home / ".claude" / "projects"
     if not projects_dir.exists():
         return []
@@ -188,39 +188,6 @@ def scan_claude(home: Path, cache: dict) -> list[dict]:
             cache[key] = [st.st_mtime, st.st_size, sess]
         if sess is not None:
             sessions.append(sess)
-
-    for meta in sorted(projects_dir.glob("*/*/subagents/agent-*.meta.json")):
-        log = meta.with_name(meta.name[:-len(".meta.json")] + ".jsonl")
-        if not log.exists():
-            continue
-        try:
-            info = json.loads(meta.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        parent = meta.parent.parent.name
-        title = " ".join(str(info.get("description", "")).split())[:90] or "(không tên)"
-        end = datetime.fromtimestamp(log.stat().st_mtime, timezone.utc).isoformat()
-        model = str(info.get("model", "")).replace("claude-", "")
-        sessions.append({
-            "id": log.stem,
-            "tool": "Claude",
-            "sub": True,
-            "parent": parent,
-            "title": title,
-            "start": end,
-            "end": end,
-            "minutes": 0,
-            "tokens": 0,
-            "turns": 0,
-            "model": model,
-            "last": "",
-            "brief_tokens": 0,
-            "full_tokens": 0,
-            "files": [],
-            "urls": [],
-            "cwd": "",
-            "head": title,
-        })
 
     return sessions
 
@@ -355,5 +322,7 @@ def scan_all(home: Path, cache_path: Path | None = None) -> tuple[list[dict], li
         except OSError:
             pass
 
+    # sub-agent runs carry no documents and outnumber real sessions, so they are not listed
+    sessions = [s for s in sessions if not s["sub"]]
     sessions.sort(key=lambda s: s["end"], reverse=True)
     return sessions, warnings
