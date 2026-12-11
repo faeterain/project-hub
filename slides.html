@@ -4,11 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-/* Windows fonts that macOS lacks. Without these Vietnamese marks fall back to a CJK font and break. */
-@font-face{font-family:'Segoe UI';font-weight:400;src:local('Helvetica Neue')}
-@font-face{font-family:'Segoe UI';font-weight:700;src:local('Helvetica Neue Bold')}
-@font-face{font-family:'Microsoft YaHei';font-weight:400;src:local('Helvetica Neue')}
-@font-face{font-family:'Microsoft YaHei';font-weight:700;src:local('Helvetica Neue Bold')}
+/* Fonts this Mac may lack. The real face comes first, so installing it later wins.
+   Without Segoe UI and YaHei, Vietnamese marks fall back to a CJK font and break; the rest would turn into Times. */
+@font-face{font-family:'Segoe UI';font-weight:400;src:local('Segoe UI'),local('Helvetica Neue')}
+@font-face{font-family:'Segoe UI';font-weight:700;src:local('Segoe UI Bold'),local('Helvetica Neue Bold')}
+@font-face{font-family:'Microsoft YaHei';font-weight:400;src:local('Microsoft YaHei'),local('Helvetica Neue')}
+@font-face{font-family:'Microsoft YaHei';font-weight:700;src:local('Microsoft YaHei Bold'),local('Helvetica Neue Bold')}
+@font-face{font-family:'Poppins';font-weight:400;src:local('Poppins'),local('Helvetica Neue')}
+@font-face{font-family:'Poppins';font-weight:700;src:local('Poppins Bold'),local('Helvetica Neue Bold')}
+@font-face{font-family:'Plus Jakarta Sans';font-weight:400;src:local('Plus Jakarta Sans'),local('Helvetica Neue')}
+@font-face{font-family:'Plus Jakarta Sans';font-weight:700;src:local('Plus Jakarta Sans Bold'),local('Helvetica Neue Bold')}
+@font-face{font-family:'Be Vietnam Pro';font-weight:400;src:local('Be Vietnam Pro'),local('Helvetica Neue')}
+@font-face{font-family:'Be Vietnam Pro';font-weight:700;src:local('Be Vietnam Pro Bold'),local('Helvetica Neue Bold')}
+@font-face{font-family:'Poppins Bold';font-weight:400;src:local('Poppins Bold'),local('Helvetica Neue Bold')}
+@font-face{font-family:'Consolas';font-weight:400;src:local('Consolas'),local('Menlo Regular')}
+@font-face{font-family:'Consolas';font-weight:700;src:local('Consolas Bold'),local('Menlo Bold')}
 html,body{margin:0;height:100%;background:#121211}
 #deck{height:100%;overflow:auto}
 </style>
