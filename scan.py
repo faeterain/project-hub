@@ -12,6 +12,7 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "c
 URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
 URL_SKIP_RE = re.compile(r"localhost|127\.0\.0\.1|example\.|schemas?\.|definite\.app|claude\.com/claude-code|\$|\{|<")
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+CACHE_VERSION = 2  # bump when parsing changes, so cached sessions are parsed again
 
 
 def _iso_utc(ts: str) -> datetime | None:
@@ -68,6 +69,15 @@ def _parse_claude_main(path: Path) -> dict | None:
                 if dt is not None:
                     times.append(dt)
                     last_ts = dt.isoformat()
+
+            # a message typed while Claude was working is stored as a queued_command, not a user record
+            a = o.get("attachment")
+            if rtype == "attachment" and isinstance(a, dict) and a.get("type") == "queued_command" and (a.get("origin") or {}).get("kind") == "human":
+                queued = _text_of(a.get("prompt")).strip()
+                if queued and not queued.startswith(PROMPT_SKIP):
+                    prompts.append(queued)
+                    chars += len(queued)
+                continue
 
             m = o.get("message")
             if not isinstance(m, dict):
@@ -285,7 +295,7 @@ def scan_all(home: Path, cache_path: Path | None = None) -> tuple[list[dict], li
     if cache_path is not None and cache_path.exists():
         try:
             loaded = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
+            if isinstance(loaded, dict) and loaded.get("version") == CACHE_VERSION:
                 cache = loaded
         except (OSError, ValueError):
             cache = {}
@@ -303,6 +313,7 @@ def scan_all(home: Path, cache_path: Path | None = None) -> tuple[list[dict], li
             warnings.append(f"{label}: {e}")
 
     if cache_path is not None:
+        cache["version"] = CACHE_VERSION
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=cache_path.parent, prefix=".cache-", suffix=".tmp")

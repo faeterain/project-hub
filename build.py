@@ -8,7 +8,7 @@ import scan
 import store
 
 ALIAS = {"Ccodex": "C-CodeX", "ZP": "ZP TH EDI"}
-_SECRET_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+|\b(?:sk-|ghp_)[A-Za-z0-9_-]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_SECRET_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+|\b(?:sk-|ghp_)[A-Za-z0-9_-]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ(?:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]*)*)")
 _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
 
 
