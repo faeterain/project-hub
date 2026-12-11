@@ -224,14 +224,14 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(st, 200)
         _, _, html_raw = self._raw_req("GET", body["url"], token=None)
         html_txt = html_raw.decode("utf-8")
-        self.assertIn("Attachment1.png", html_txt)
+        self.assertRegex(html_txt, r"\.preview-[^\"]+\.png")
         self.assertIn("Attachment2.pdf", html_txt)
 
         css_url = body["url"].rsplit("/", 1)[0] + "/Preview.css"
         cst, chdrs, css_raw = self._raw_req("GET", css_url, token=None)
         self.assertEqual(cst, 200)
         self.assertIn("text/css", chdrs["content-type"])
-        self.assertIn("Attachment1.png", css_raw.decode("utf-8"))
+        self.assertRegex(css_raw.decode("utf-8"), r"\.preview-[^)]+\.png")
 
     def test_view_security_traversal_unknown_symlink_and_host(self):
         st, body = self._view(self.files["html"])

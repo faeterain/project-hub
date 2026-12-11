@@ -124,7 +124,7 @@ class FoundTests(unittest.TestCase):
         self.assertEqual(found.extract_candidates(""), [])
 
     def test_cache_version_bumped(self):
-        self.assertEqual(scan.CACHE_VERSION, 3)
+        self.assertEqual(scan.CACHE_VERSION, 4)
 
 
 if __name__ == "__main__":

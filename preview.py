@@ -168,12 +168,16 @@ def _convert_pdf_attachments(stage_dir: Path, to_png) -> None:
         return
 
     def _convert_one(pdf_path: Path) -> tuple[str, str] | None:
-        png_path = pdf_path.with_suffix(".png")
+        fd, png_name = tempfile.mkstemp(prefix=".preview-", suffix=".png", dir=pdf_path.parent)
+        os.close(fd)
+        png_path = Path(png_name)
         try:
             to_png(str(pdf_path), str(png_path))
         except Exception:
+            png_path.unlink(missing_ok=True)
             return None
-        if not png_path.is_file():
+        if not png_path.is_file() or png_path.stat().st_size == 0:
+            png_path.unlink(missing_ok=True)
             return None
         return pdf_path.name, png_path.name
 

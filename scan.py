@@ -14,7 +14,7 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "c
 URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
 URL_SKIP_RE = re.compile(r"localhost|127\.0\.0\.1|example\.|schemas?\.|definite\.app|claude\.com/claude-code|\$|\{|<")
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
-CACHE_VERSION = 3  # bump when parsing changes, so cached sessions are parsed again
+CACHE_VERSION = 4  # bump when parsing changes, so cached sessions are parsed again
 
 
 def _iso_utc(ts: str) -> datetime | None:
@@ -135,6 +135,14 @@ def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
     for norm, at in candidates.items():
         if found.is_session_file(norm, start_ts, end_ts) and at >= files.get(norm, ""):
             files[norm] = at
+    projects = (home or Path.home()) / ".claude" / "projects"
+    for fp in list(files):
+        try:
+            parts = Path(os.path.abspath(fp)).relative_to(projects.absolute()).parts
+            if len(parts) >= 4 and parts[2] == "tool-results":
+                del files[fp]
+        except ValueError:
+            pass
     work = sum(sec for a, b in zip(times, times[1:]) if 0 <= (sec := (b - a).total_seconds()) < 300)
     name = custom_title or ai_title or prompts[0][:70]
     head = (name + " " + " ".join(prompts[:3])).strip()

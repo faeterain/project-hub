@@ -125,7 +125,7 @@ def is_session_file(path: str, start_ts: float, end_ts: float) -> bool:
     """Return True if path is an existing regular file created or modified in [start-60s, end+600s]."""
     try:
         st = os.stat(path)
-    except OSError:
+    except (OSError, ValueError):
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
