@@ -123,8 +123,12 @@ class FoundTests(unittest.TestCase):
         self.assertLess(elapsed, 1.0)
         self.assertEqual(found.extract_candidates(""), [])
 
+    def test_html_paths_found_but_not_html_urls(self):
+        text = 'node render.js flow.json "out/flow diagram.html" > /dev/null; see https://site.test/docs/page.html'
+        self.assertEqual(found.extract_candidates(text), ["out/flow diagram.html"])
+
     def test_cache_version_bumped(self):
-        self.assertEqual(scan.CACHE_VERSION, 4)
+        self.assertEqual(scan.CACHE_VERSION, 5)
 
 
 if __name__ == "__main__":

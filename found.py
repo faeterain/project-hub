@@ -4,7 +4,7 @@ import re
 import stat
 from urllib.parse import unquote
 
-OFFICE_EXTS = (".docx", ".xlsx", ".pptx", ".pdf")
+FOUND_EXTS = (".docx", ".xlsx", ".pptx", ".pdf", ".html")  # types agents usually produce with scripts
 MAX_TEXT_LEN = 100_000
 
 _MD_HTTP_RE = re.compile(r"\]\(https?://[^)\r\n]{0,2000}\)", re.I)
@@ -21,9 +21,9 @@ _TOKEN_RE = re.compile(r"[^\s,;\"'`<>()\[\]{}]+")
 _MD_TITLE_RE = re.compile(r"""\s+(?:"[^"]*"|'[^']*')\s*$""")
 
 
-def _has_office_ext(value: str) -> bool:
+def _has_found_ext(value: str) -> bool:
     low = value.lower()
-    return "http://" not in low and "https://" not in low and low.endswith(OFFICE_EXTS)
+    return "http://" not in low and "https://" not in low and low.endswith(FOUND_EXTS)
 
 
 def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
@@ -37,7 +37,7 @@ def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
 
 
 def extract_candidates(text: str) -> list[str]:
-    """Extract candidate .docx/.xlsx/.pptx/.pdf paths from Bash commands or assistant text."""
+    """Extract candidate .docx/.xlsx/.pptx/.pdf/.html paths from Bash commands or assistant text."""
     if not isinstance(text, str) or not text:
         return []
     work = text[:MAX_TEXT_LEN]
@@ -53,7 +53,7 @@ def extract_candidates(text: str) -> list[str]:
         if target.startswith("<") and target.endswith(">"):
             target = target[1:-1].strip()
         decoded = unquote(target)
-        if _has_office_ext(decoded):
+        if _has_found_ext(decoded):
             out.append(decoded)
             md_spans.append((m.start(1), m.end(1)))
     work = _blank_spans(work, md_spans)
@@ -64,7 +64,7 @@ def extract_candidates(text: str) -> list[str]:
             val = m.group(1).strip()
             if val.startswith("-") and "=" in val:
                 val = val.split("=", 1)[1].strip()
-            if _has_office_ext(val):
+            if _has_found_ext(val):
                 out.append(val)
                 q_spans.append((m.start(), m.end()))
         work = _blank_spans(work, q_spans)
@@ -75,11 +75,11 @@ def extract_candidates(text: str) -> list[str]:
             continue
         if "=" in clean:
             rhs = clean.split("=", 1)[1].lstrip("\"'`([<*").rstrip(".,;:!?)'\"`]>_*")
-            if rhs and _has_office_ext(rhs):
+            if rhs and _has_found_ext(rhs):
                 out.append(rhs)
-            if not clean.startswith("-") and _has_office_ext(clean):
+            if not clean.startswith("-") and _has_found_ext(clean):
                 out.append(clean)
-        elif _has_office_ext(clean):
+        elif _has_found_ext(clean):
             out.append(clean)
 
     return out
@@ -136,7 +136,7 @@ def is_session_file(path: str, start_ts: float, end_ts: float) -> bool:
 
 
 def collect_candidates(text: str, cwd: str, home: Path | None, at: str, out: dict[str, str]) -> None:
-    """Resolve office/pdf candidates in text and record their mention timestamp."""
+    """Resolve document candidates in text and record their mention timestamp."""
     if not text:
         return
     for raw in extract_candidates(text):

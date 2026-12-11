@@ -14,7 +14,7 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "c
 URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
 URL_SKIP_RE = re.compile(r"localhost|127\.0\.0\.1|example\.|schemas?\.|definite\.app|claude\.com/claude-code|\$|\{|<")
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
-CACHE_VERSION = 4  # bump when parsing changes, so cached sessions are parsed again
+CACHE_VERSION = 5  # bump when parsing changes, so cached sessions are parsed again
 
 
 def _iso_utc(ts: str) -> datetime | None:
