@@ -8,6 +8,7 @@ import scan
 import store
 
 ALIAS = {"Ccodex": "C-CodeX", "ZP": "ZP TH EDI"}
+_SECRET_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+|\b(?:sk-|ghp_)[A-Za-z0-9_-]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
 
 
@@ -55,7 +56,7 @@ def _short_path(path: str, home: Path) -> str:
 
 
 def _mask_urls_in_text(text: str) -> str:
-    return _URL_RE.sub(lambda m: rules.mask_url(m.group(0)), text)
+    return _SECRET_RE.sub("***", _URL_RE.sub(lambda m: rules.mask_url(m.group(0)), text))
 
 
 def build_data(home: Path) -> dict:
@@ -113,13 +114,13 @@ def build_data(home: Path) -> dict:
             }
             for f in s["files"]
         ]
-        urls = [{"url": rules.mask_url(u["url"]), "at": u["at"]} for u in s["urls"]]
+        urls = [{"url": _mask_urls_in_text(u["url"]), "at": u["at"]} for u in s["urls"]]
         sessions.append({
             "id": sid,
             "tool": s["tool"],
             "sub": s["sub"],
             "parent": s["parent"],
-            "title": renames.get(sid, s["title"]),
+            "title": _mask_urls_in_text(renames.get(sid, s["title"])),
             "project": proj,
             "start": s["start"],
             "end": s["end"],

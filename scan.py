@@ -38,6 +38,8 @@ def _parse_claude_main(path: Path) -> dict | None:
 
     with path.open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
+            if not line.endswith("\n"):
+                continue
             line = line.strip()
             if not line:
                 continue
@@ -240,16 +242,22 @@ def scan_codex(home: Path) -> list[dict]:
     return sessions
 
 
-def scan_agy(home: Path) -> list[dict]:
-    """Scan agy conversation summary databases under home."""
+def scan_agy(home: Path, warnings: list[str] | None = None) -> list[dict]:
+    """Scan agy conversation summary databases under home; a broken one is reported in warnings."""
     seen: set[str] = set()
     sessions: list[dict] = []
     for d in ("antigravity", "antigravity-cli"):
         db = home / ".gemini" / d / "conversation_summaries.db"
-        rows = _query_sqlite(
-            db,
-            "select conversation_id, title, preview, workspace_uris, last_modified_time, nesting_depth, parent_conversation_id from conversation_summaries",
-        )
+        try:
+            rows = _query_sqlite(
+                db,
+                "select conversation_id, title, preview, workspace_uris, last_modified_time, nesting_depth, parent_conversation_id from conversation_summaries",
+            )
+        except Exception as e:
+            if warnings is None:
+                raise
+            warnings.append(f"agy ({d}): {e}")
+            continue
         for sid, title, preview, uris, modified, depth, parent in rows:
             if sid in seen:
                 continue
@@ -287,7 +295,7 @@ def scan_all(home: Path, cache_path: Path | None = None) -> tuple[list[dict], li
     for label, fn in (
         ("Claude", lambda: scan_claude(home, cache)),
         ("Codex", lambda: scan_codex(home)),
-        ("agy", lambda: scan_agy(home)),
+        ("agy", lambda: scan_agy(home, warnings)),
     ):
         try:
             sessions.extend(fn())

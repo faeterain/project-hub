@@ -1,6 +1,7 @@
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import stat
 from pathlib import Path
 import subprocess
 import threading
@@ -56,7 +57,7 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         if path.startswith("/api/") and path != "/api/ping":
             tok = self.headers.get("X-Hub-Token", "")
-            if not hmac.compare_digest(tok, self.server.token):
+            if not tok.isascii() or not hmac.compare_digest(tok, self.server.token):
                 self._send_json(403, {"error": "Forbidden token"})
                 return False
         return True
@@ -104,7 +105,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/apply-preview":
             st = store.load(self.server.home)
             self._send_json(200, {
-                "renames": [{"id": k, "title": v} for k, v in st["renames"].items()],
+                "renames": [{"id": k, "title": build._mask_urls_in_text(v)} for k, v in st["renames"].items()],
                 "moves": [{"id": k, "project": v} for k, v in st["moves"].items()],
                 "ide_running": apply.ide_running(),
             })
@@ -196,11 +197,22 @@ class _Handler(BaseHTTPRequestHandler):
                 for f in s.get("files", [])
                 if f["path"].lower().endswith(scan.DOC_EXTS)
             }
-            if fp not in allowed:
+            try:
+                path_obj = Path(fp)
+                mode = path_obj.stat().st_mode
+                safe_file = not path_obj.is_symlink() and stat.S_ISREG(mode) and not (mode & 0o111)
+            except (OSError, ValueError):
+                safe_file = False
+            if fp not in allowed or not safe_file:
                 self._send_json(404, {"error": "Document not in listed sessions"})
                 return
             self.server.opener(fp)
             self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/stop":
+            self._send_json(200, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
 
         if path == "/api/apply":

@@ -3,13 +3,12 @@ import json
 import os
 from pathlib import Path
 import secrets
-import signal
 import subprocess
 import sys
 import time
 from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import apply
 import build
@@ -67,7 +66,9 @@ def _cmd_serve(home: Path, port: int) -> int:
     d = store.data_dir(home)
     d.mkdir(parents=True, exist_ok=True)
     srv_file = d / "server.json"
-    srv_file.write_text(json.dumps({"pid": os.getpid(), "port": srv.server_address[1]}), encoding="utf-8")
+    fd = os.open(srv_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"pid": os.getpid(), "port": srv.server_address[1], "token": token}, f)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -102,6 +103,9 @@ def _cmd_open(home: Path, from_date: str | None, to_date: str | None) -> int:
             if _ping(DEFAULT_PORT):
                 break
             time.sleep(0.1)
+        else:
+            print("Không thể khởi động project-hub", file=sys.stderr)
+            return 1
 
     params = {}
     if from_date:
@@ -119,10 +123,14 @@ def _cmd_stop(home: Path) -> int:
     srv_file = store.data_dir(home) / "server.json"
     if srv_file.exists():
         try:
-            pid = json.loads(srv_file.read_text(encoding="utf-8")).get("pid")
-            if isinstance(pid, int):
-                os.kill(pid, signal.SIGTERM)
-        except (OSError, ValueError):
+            info = json.loads(srv_file.read_text(encoding="utf-8"))
+            port, token = info.get("port"), info.get("token")
+            if isinstance(port, int) and 0 < port < 65536 and isinstance(token, str) and token:
+                req = Request(f"http://127.0.0.1:{port}/api/stop", data=b"{}",
+                              headers={"X-Hub-Token": token, "Content-Type": "application/json"}, method="POST")
+                with urlopen(req, timeout=1):
+                    pass
+        except (OSError, ValueError, URLError):
             pass
         srv_file.unlink(missing_ok=True)
     return 0

@@ -2,13 +2,13 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import uuid
 
 import build
 import rules
+import scan
 import store
 
 _ALIAS_REV = {v: k for k, v in build.ALIAS.items()}
@@ -23,16 +23,22 @@ def ide_running() -> bool:
 def append_title(log: Path, session_id: str, title: str) -> None:
     """Append a custom-title JSONL record on its own line to a Claude session log."""
     line = (json.dumps({"type": "custom-title", "sessionId": session_id, "customTitle": title}, ensure_ascii=False) + "\n").encode("utf-8")
-    with log.open("r+b") as f:
-        f.seek(0, os.SEEK_END)
-        if f.tell() > 0:
+    with log.open("rb") as f:
+        if f.seek(0, os.SEEK_END) > 0:
             f.seek(-1, os.SEEK_END)
             if f.read(1) != b"\n":
-                f.write(b"\n")
-        f.write(line)
+                line = b"\n" + line
+    # one O_APPEND write: a running session can add lines at the same time without being overwritten
+    fd = os.open(log, os.O_WRONLY | os.O_APPEND)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
 
 
 def _find_claude_log(home: Path, sid: str) -> Path | None:
+    if not sid or any(c in sid for c in "/*?[]\\") or sid in (".", ".."):
+        return None
     projects_dir = home / ".claude" / "projects"
     if not projects_dir.exists():
         return None
@@ -91,23 +97,28 @@ def apply_pending(home: Path, running: bool | None = None) -> dict:
     backup = ""
     done_renames: set[str] = set()
     done_moves: set[str] = set()
+    sessions, _ = scan.scan_all(home, cache_path=store.data_dir(home) / "cache.json")
+    non_claude = {s["id"] for s in sessions if s["tool"] != "Claude"}
 
     for sid, title in renames.items():
         log = _find_claude_log(home, sid)
         if log is None:
             skipped.append(f"Bỏ qua đổi tên {sid} (không có log Claude chính)")
-            done_renames.add(sid)
+            if sid in non_claude:
+                done_renames.add(sid)
             continue
         append_title(log, sid, title)
         renamed += 1
         done_renames.add(sid)
+        store.update(home, lambda data: data["renames"].pop(sid, None) if data["renames"].get(sid) == title else None)
 
     claude_moves: list[tuple[str, str, Path]] = []
     for sid, proj in moves.items():
         log = _find_claude_log(home, sid)
         if log is None:
             skipped.append(f"Bỏ qua gom nhóm {sid} (không có log Claude chính)")
-            done_moves.add(sid)
+            if sid in non_claude:
+                done_moves.add(sid)
         else:
             claude_moves.append((sid, proj, log))
 
@@ -121,8 +132,9 @@ def apply_pending(home: Path, running: bool | None = None) -> dict:
             else:
                 backups_dir = store.data_dir(home) / "backups"
                 backups_dir.mkdir(parents=True, exist_ok=True)
-                backup_path = backups_dir / f"state-{datetime.now().strftime('%Y%m%d-%H%M%S')}.vscdb"
-                shutil.copy2(db, backup_path)
+                backup_path = backups_dir / f"state-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{uuid.uuid4().hex}.vscdb"
+                with sqlite3.connect(db) as source, sqlite3.connect(backup_path) as destination:
+                    source.backup(destination)
                 backup = str(backup_path)
 
                 con = sqlite3.connect(db, isolation_level=None)
@@ -188,9 +200,9 @@ def apply_pending(home: Path, running: bool | None = None) -> dict:
     if done_renames or done_moves:
         def _clear(data: dict) -> None:
             for sid in done_renames:
-                data["renames"].pop(sid, None)
+                data["renames"].pop(sid, None) if data["renames"].get(sid) == renames[sid] else None
             for sid in done_moves:
-                data["moves"].pop(sid, None)
+                data["moves"].pop(sid, None) if data["moves"].get(sid) == moves[sid] else None
         store.update(home, _clear)
 
     return {"renamed": renamed, "grouped": grouped, "skipped": skipped, "backup": backup}
@@ -209,5 +221,6 @@ def restore(home: Path, running: bool | None = None) -> Path:
     newest = files[0]
     db = build.state_db_path(home)
     db.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(newest, db)
+    with sqlite3.connect(newest) as source, sqlite3.connect(db) as destination:
+        source.backup(destination)
     return newest
