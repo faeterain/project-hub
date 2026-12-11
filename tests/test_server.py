@@ -1,0 +1,130 @@
+import http.client
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+import hub
+import server
+import store
+from tests.fake_home import make_home
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = make_home(Path(self.tmp.name))
+        self.opened: list[str] = []
+        self.token = "test-secret-token"
+        self.srv = server.make_server(self.home, 0, self.token, opener=self.opened.append)
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+
+    def _req(self, method: str, path: str, body=None, token: str | None = "DEFAULT", host: str | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Host": host or f"127.0.0.1:{self.port}"}
+        if token == "DEFAULT":
+            headers["X-Hub-Token"] = self.token
+        elif token is not None:
+            headers["X-Hub-Token"] = token
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        conn.close()
+        return resp.status, json.loads(raw) if raw else None
+
+    def get(self, path: str, token: str | None = "DEFAULT", host: str | None = None):
+        return self._req("GET", path, token=token, host=host)
+
+    def post(self, path: str, body, token: str | None = "DEFAULT", host: str | None = None):
+        return self._req("POST", path, body=body, token=token, host=host)
+
+    def test_guard(self):
+        self.assertEqual(self.get("/api/data", token=None)[0], 403)
+        self.assertEqual(self.get("/api/data", host="evil.test")[0], 403)
+        self.assertEqual(self.get("/api/ping", token=None)[0], 200)
+
+    def test_data_and_pin(self):
+        path = next(s for s in self.get("/api/data")[1]["sessions"] if s["id"] == "aaa")["files"][0]["path"]
+        self.assertEqual(self.post("/api/pin", {"project": "C-CodeX", "path": path, "on": True})[0], 200)
+        self.assertEqual(self.get("/api/data")[1]["pins"], [{"project": "C-CodeX", "path": path}])
+        self.assertEqual(self.post("/api/pin", {"project": "C-CodeX", "path": path, "on": False})[0], 200)
+        self.assertEqual(self.get("/api/data")[1]["pins"], [])
+
+    def test_open_only_listed_documents(self):
+        data = self.get("/api/data")[1]
+        doc_path = next(s for s in data["sessions"] if s["id"] == "aaa")["files"][0]["path"]
+        self.assertEqual(self.post("/api/open", {"path": "/etc/passwd"})[0], 404)
+        self.assertEqual(self.opened, [])
+        self.assertEqual(self.post("/api/open", {"path": doc_path})[0], 200)
+        self.assertEqual(self.opened, [doc_path])
+
+    def test_bad_body(self):
+        self.assertEqual(self.post("/api/rename", {"id": "aaa"})[0], 400)
+        self.assertEqual(self.post("/api/doc-state", {"path": "/a.md", "state": "bogus"})[0], 400)
+
+    def test_mutations_and_apply_preview(self):
+        self.assertEqual(self.post("/api/rename", {"id": "aaa", "title": "Mới"})[0], 200)
+        self.assertEqual(self.post("/api/move", {"id": "aaa", "project": "Presale"})[0], 200)
+        self.assertEqual(self.post("/api/project", {"name": "Nhóm mới"})[0], 200)
+        status, preview = self.get("/api/apply-preview")
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["renames"], [{"id": "aaa", "title": "Mới"}])
+        self.assertEqual(preview["moves"], [{"id": "aaa", "project": "Presale"}])
+
+    def test_cli_commands(self):
+        buf = io.StringIO()
+        old_sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "aaa"
+        try:
+            with redirect_stdout(buf):
+                hub.main(["--home", str(self.home), "current"])
+        finally:
+            if old_sid is None:
+                os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            else:
+                os.environ["CLAUDE_CODE_SESSION_ID"] = old_sid
+        cur = json.loads(buf.getvalue())
+        self.assertEqual(cur["session_id"], "aaa")
+        self.assertEqual(cur["guess"], "C-CodeX")
+
+        hub.main(["--home", str(self.home), "assign", "aaa", "Presale"])
+        self.assertEqual(store.load(self.home)["choices"]["aaa"], "Presale")
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            hub.main(["--home", str(self.home), "digest", "--full"])
+        dig = json.loads(buf2.getvalue())
+        ids = {s["id"] for s in dig["sessions"]}
+        self.assertNotIn("aaa", ids)
+        self.assertIn("bbb", ids)
+        bbb = next(s for s in dig["sessions"] if s["id"] == "bbb")
+        self.assertIn("log", bbb)
+
+        regroup_file = Path(self.tmp.name) / "regroup.json"
+        regroup_file.write_text(json.dumps({"aaa": "Other", "bbb": "Web / Dojo"}), encoding="utf-8")
+        buf3 = io.StringIO()
+        with redirect_stdout(buf3):
+            hub.main(["--home", str(self.home), "regroup", str(regroup_file)])
+        res = json.loads(buf3.getvalue())
+        self.assertEqual(res, {"changed": 1, "kept": 1})
+        self.assertEqual(store.load(self.home)["choices"]["bbb"], "Web / Dojo")
+
+
+if __name__ == "__main__":
+    unittest.main()

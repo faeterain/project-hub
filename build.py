@@ -1,0 +1,150 @@
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+import rules
+import scan
+import store
+
+ALIAS = {"Ccodex": "C-CodeX", "ZP": "ZP TH EDI"}
+_URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
+
+
+def state_db_path(home: Path) -> Path:
+    """Return the Antigravity IDE state.vscdb path under home."""
+    return home / "Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb"
+
+
+def tree_groups(home: Path) -> dict[str, str]:
+    """Read Claude Code session groups from Antigravity IDE's state.vscdb."""
+    db = state_db_path(home)
+    if not db.exists():
+        return {}
+    con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+    try:
+        rows = con.execute("SELECT value FROM ItemTable WHERE key='Anthropic.claude-code'").fetchall()
+    finally:
+        con.close()
+
+    groups_map: dict[str, str] = {}
+    for (raw_val,) in rows:
+        text = raw_val.decode("utf-8") if isinstance(raw_val, bytes) else raw_val
+        state = json.loads(text)
+        for k, groups in state.items():
+            if not k.startswith("sessionGroups:") or not isinstance(groups, list):
+                continue
+            for g in groups:
+                name = g.get("name", "")
+                if not name or name == "Other":
+                    continue
+                mapped = ALIAS.get(name, name)
+                for sid in g.get("sessionIds") or []:
+                    groups_map[sid] = mapped
+    return groups_map
+
+
+def _short_path(path: str, home: Path) -> str:
+    w_prefix = str(home / "Work/ZP/formbuilder-main") + "/"
+    h_str = str(home)
+    if path.startswith(w_prefix):
+        return path[len(w_prefix):]
+    if path == h_str or path.startswith(h_str + "/"):
+        return "~" + path[len(h_str):]
+    return path
+
+
+def _mask_urls_in_text(text: str) -> str:
+    return _URL_RE.sub(lambda m: rules.mask_url(m.group(0)), text)
+
+
+def build_data(home: Path) -> dict:
+    """Scan logs, apply rules and user overrides, and return the Data contract dict."""
+    raw_sessions, warnings = scan.scan_all(home, cache_path=store.data_dir(home) / "cache.json")
+    st = store.load(home)
+    try:
+        tree = tree_groups(home)
+    except Exception as e:
+        warnings.append(f"state.vscdb: {e}")
+        tree = {}
+
+    choices = st["choices"]
+    renames = st["renames"]
+    moves = st["moves"]
+
+    assigned = {
+        s["id"]: rules.project_for(s, home, choices, tree)
+        for s in raw_sessions
+    }
+    for s in raw_sessions:
+        sid = s["id"]
+        if s["sub"] and sid not in choices and sid not in tree and assigned[sid] == rules.UNKNOWN:
+            parent = s.get("parent", "")
+            if parent in assigned and assigned[parent] != rules.UNKNOWN:
+                assigned[sid] = assigned[parent]
+
+    edited: dict[str, str] = {}
+    for s in raw_sessions:
+        for f in s["files"]:
+            p, at = f["path"], f["at"]
+            if at >= edited.get(p, ""):
+                edited[p] = at
+    old_map = rules.mark_old(edited, st["doc_state"])
+
+    sessions: list[dict] = []
+    projects: list[str] = []
+    seen_projects: set[str] = set()
+
+    for s in raw_sessions:
+        sid = s["id"]
+        proj = assigned[sid]
+        if proj not in seen_projects and proj != rules.UNKNOWN:
+            seen_projects.add(proj)
+            projects.append(proj)
+
+        files = [
+            {
+                "path": f["path"],
+                "short": _short_path(f["path"], home),
+                "at": f["at"],
+                "project": rules.folder_project(f["path"], home) or proj,
+                "old": old_map.get(f["path"], ""),
+                "draft": rules.is_draft(f["path"]),
+            }
+            for f in s["files"]
+        ]
+        urls = [{"url": rules.mask_url(u["url"]), "at": u["at"]} for u in s["urls"]]
+        sessions.append({
+            "id": sid,
+            "tool": s["tool"],
+            "sub": s["sub"],
+            "parent": s["parent"],
+            "title": renames.get(sid, s["title"]),
+            "project": proj,
+            "start": s["start"],
+            "end": s["end"],
+            "minutes": s["minutes"],
+            "tokens": s["tokens"],
+            "turns": s["turns"],
+            "model": s["model"],
+            "last": _mask_urls_in_text(s["last"]),
+            "brief_tokens": s["brief_tokens"],
+            "full_tokens": s["full_tokens"],
+            "files": files,
+            "urls": urls,
+        })
+
+    for p in st["projects"]:
+        if p and p != rules.UNKNOWN and p not in seen_projects:
+            seen_projects.add(p)
+            projects.append(p)
+    if any(s["project"] == rules.UNKNOWN for s in sessions):
+        projects.append(rules.UNKNOWN)
+
+    return {
+        "projects": projects,
+        "sessions": sessions,
+        "pins": st["pins"],
+        "pending": len(renames) + len(moves),
+        "warnings": warnings,
+    }

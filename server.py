@@ -1,0 +1,217 @@
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import threading
+from urllib.parse import urlsplit
+
+import apply
+import build
+import scan
+import store
+
+_PAGE_PATH = Path(__file__).resolve().parent / "page.html"
+
+
+class _HubServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass, home: Path, token: str, opener):
+        self.home = home
+        self.token = token
+        self.opener = opener
+        self.last_data: dict | None = None
+        self.data_lock = threading.Lock()
+        super().__init__(server_address, RequestHandlerClass)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def _send_json(self, code: int, obj: dict) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_html(self, code: int, html: str) -> None:
+        raw = html.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _guard(self, path: str) -> bool:
+        port = self.server.server_address[1]
+        host = self.headers.get("Host", "")
+        if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self._send_json(403, {"error": "Forbidden host"})
+            return False
+        if path.startswith("/api/") and path != "/api/ping":
+            tok = self.headers.get("X-Hub-Token", "")
+            if not hmac.compare_digest(tok, self.server.token):
+                self._send_json(403, {"error": "Forbidden token"})
+                return False
+        return True
+
+    def _read_json(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length"})
+            return None
+        if length < 0 or length > 1_048_576:
+            self._send_json(400, {"error": "Body size out of range"})
+            return None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._send_json(400, {"error": "Invalid JSON"})
+            return None
+        if not isinstance(data, dict):
+            self._send_json(400, {"error": "Body must be a JSON object"})
+            return None
+        return data
+
+    def do_GET(self) -> None:
+        path = urlsplit(self.path).path
+        if not self._guard(path):
+            return
+        if path == "/":
+            if not _PAGE_PATH.exists():
+                self._send_json(404, {"error": "page.html not found"})
+                return
+            html = _PAGE_PATH.read_text(encoding="utf-8").replace("__TOKEN__", self.server.token)
+            self._send_html(200, html)
+            return
+        if path == "/api/ping":
+            self._send_json(200, {"app": "project-hub"})
+            return
+        if path == "/api/data":
+            data = build.build_data(self.server.home)
+            with self.server.data_lock:
+                self.server.last_data = data
+            self._send_json(200, data)
+            return
+        if path == "/api/apply-preview":
+            st = store.load(self.server.home)
+            self._send_json(200, {
+                "renames": [{"id": k, "title": v} for k, v in st["renames"].items()],
+                "moves": [{"id": k, "project": v} for k, v in st["moves"].items()],
+                "ide_running": apply.ide_running(),
+            })
+            return
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        path = urlsplit(self.path).path
+        if not self._guard(path):
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        home = self.server.home
+
+        if path == "/api/pin":
+            proj, fp, on = body.get("project"), body.get("path"), body.get("on")
+            if not isinstance(proj, str) or not isinstance(fp, str) or not isinstance(on, bool):
+                self._send_json(400, {"error": "Expected project (str), path (str), on (bool)"})
+                return
+            def _pin(st: dict) -> None:
+                entry = {"project": proj, "path": fp}
+                pins = [p for p in st["pins"] if not (p.get("project") == proj and p.get("path") == fp)]
+                if on:
+                    pins.append(entry)
+                st["pins"] = pins
+            store.update(home, _pin)
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/rename":
+            sid, title = body.get("id"), body.get("title")
+            if not isinstance(sid, str) or not sid or not isinstance(title, str):
+                self._send_json(400, {"error": "Expected id (str) and title (str)"})
+                return
+            store.update(home, lambda st: st["renames"].__setitem__(sid, title))
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/move":
+            sid, proj = body.get("id"), body.get("project")
+            if not isinstance(sid, str) or not sid or not isinstance(proj, str) or not proj:
+                self._send_json(400, {"error": "Expected id (str) and project (str)"})
+                return
+            def _move(st: dict) -> None:
+                st["choices"][sid] = proj
+                st["moves"][sid] = proj
+            store.update(home, _move)
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/project":
+            name = body.get("name")
+            if not isinstance(name, str) or not name.strip():
+                self._send_json(400, {"error": "Expected non-empty name (str)"})
+                return
+            clean = name.strip()
+            store.update(home, lambda st: st["projects"].append(clean) if clean not in st["projects"] else None)
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/doc-state":
+            fp, state = body.get("path"), body.get("state")
+            if not isinstance(fp, str) or not fp or state not in ("old", "current", None):
+                self._send_json(400, {"error": "Expected path (str) and state ('old'|'current'|null)"})
+                return
+            def _doc(st: dict) -> None:
+                if state is None:
+                    st["doc_state"].pop(fp, None)
+                else:
+                    st["doc_state"][fp] = state
+            store.update(home, _doc)
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/open":
+            fp = body.get("path")
+            if not isinstance(fp, str) or not fp:
+                self._send_json(400, {"error": "Expected path (str)"})
+                return
+            with self.server.data_lock:
+                data = self.server.last_data
+                if data is None:
+                    data = build.build_data(home)
+                    self.server.last_data = data
+            allowed = {
+                f["path"]
+                for s in data.get("sessions", [])
+                for f in s.get("files", [])
+                if f["path"].lower().endswith(scan.DOC_EXTS)
+            }
+            if fp not in allowed:
+                self._send_json(404, {"error": "Document not in listed sessions"})
+                return
+            self.server.opener(fp)
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/apply":
+            self._send_json(200, apply.apply_pending(home))
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+
+def make_server(home: Path, port: int, token: str, opener=None) -> ThreadingHTTPServer:
+    """Create the localhost-only ThreadingHTTPServer for project-hub."""
+    if opener is None:
+        opener = lambda p: subprocess.run(["open", p], check=False)
+    return _HubServer(("127.0.0.1", port), _Handler, home, token, opener)
