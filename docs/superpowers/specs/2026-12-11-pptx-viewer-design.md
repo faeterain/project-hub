@@ -32,6 +32,7 @@ Chọn A vì dùng được phông nhúng trong file và chỉ là một file Ja
 - Thư viện không mở được file thì khung tự chuyển sang bản Quick Look và ghi một dòng "Đang xem bản dự phòng".
 - Quick Look chỉ mở được 13/19 file thật (11/12). File mà cả hai đều không mở được thì khung báo "Không xem được", vẫn còn nút "Mở bằng app".
 - Một slide lỗi riêng lẻ thì thư viện để ô báo lỗi tại chỗ, các slide khác vẫn hiện.
+- Bấm "Mở bằng app" thì khung xem tự đóng để trả lại RAM (áp dụng cho mọi loại file). Nếu mở không được thì khung vẫn giữ nguyên.
 - Giới hạn 50 MB giữ nguyên.
 
 ## Cách làm
