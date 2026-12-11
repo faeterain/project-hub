@@ -30,6 +30,7 @@ Chọn A vì dùng được phông nhúng trong file và chỉ là một file Ja
 
 - Các slide xếp dọc, cuộn như xem PDF. Chỉ slide đang ở gần màn hình mới được vẽ (`listOptions.windowed`). Cuộn hết file nặng nhất (42 slide) hai lượt: tab lên đỉnh 500 MB rồi về 414 MB. Xem từng slide một thì tốn hơn (đỉnh 569 MB, không giảm).
 - Thư viện không mở được file thì khung tự chuyển sang bản Quick Look và ghi một dòng "Đang xem bản dự phòng".
+- Quick Look chỉ mở được 13/19 file thật (11/12). File mà cả hai đều không mở được thì khung báo "Không xem được", vẫn còn nút "Mở bằng app".
 - Một slide lỗi riêng lẻ thì thư viện để ô báo lỗi tại chỗ, các slide khác vẫn hiện.
 - Giới hạn 50 MB giữ nguyên.
 
