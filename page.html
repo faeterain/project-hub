@@ -154,7 +154,7 @@ function openViewer(f){
   }
   function load(fallback){
     api("/api/view", {path:f.path, fallback:fallback}).then(function(r){
-      if (!dlg.isConnected) return;
+      if (!dlg.open) return;
       var frame = {src:r.url, title:name};
       // a PDF viewer does not start inside a sandboxed frame; every other kind stays isolated
       if (r.kind !== "pdf") frame.sandbox = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
@@ -166,7 +166,8 @@ function openViewer(f){
     }).catch(function(e){ say("Không xem được: " + e.message, "alert"); });
   }
   function awaitSlides(view){
-    function useFallback(){ stopWaiting(); say("Đang mở bản dự phòng…", "status"); load(true); }
+    // dialog.close() fires its event later, so a message or the timer can still land after closing
+    function useFallback(){ stopWaiting(); if (!dlg.open) return; say("Đang mở bản dự phòng…", "status"); load(true); }
     onMessage = function(e){
       if (e.source !== view.contentWindow || !e.data) return;
       if (e.data.pptx === "ok") stopWaiting();

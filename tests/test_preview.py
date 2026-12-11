@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -292,6 +293,23 @@ class PreviewTests(unittest.TestCase):
             cache_dir = self.srv.tickets[ticket]
         (cache_dir / "leak.html").symlink_to("/etc/passwd")
         self.assertEqual(self._raw_req("GET", f"/view/{ticket}/leak.html", token=None)[0], 404)
+
+    def test_open_reports_error_when_no_app_can_open_the_file(self):
+        def failing(path):
+            raise subprocess.CalledProcessError(1, ["open", path])
+
+        self.srv.opener = failing
+        status, _, raw = self._raw_req("POST", "/api/open", {"path": str(self.files["pptx"])})
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(raw), {"error": "macOS không mở được file này"})
+
+    def test_default_opener_notices_a_failed_open(self):
+        srv = server.make_server(self.home, 0, self.token)
+        self.addCleanup(srv.server_close)
+        with mock.patch("server.subprocess.run") as run_mock:
+            srv.opener("/a/b.pptx")
+        self.assertEqual(run_mock.call_args.args[0], ["open", "/a/b.pptx"])
+        self.assertTrue(run_mock.call_args.kwargs["check"])
 
     def test_default_subprocesses_use_no_shell_and_timeout(self):
         with mock.patch("preview.subprocess.run") as run_mock:

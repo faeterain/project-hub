@@ -261,7 +261,11 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._is_allowed_doc(fp):
                 self._send_json(404, {"error": "Document not in listed sessions"})
                 return
-            self.server.opener(fp)
+            try:
+                self.server.opener(fp)
+            except (OSError, subprocess.SubprocessError):
+                self._send_json(500, {"error": "macOS không mở được file này"})
+                return
             self._send_json(200, {"ok": True})
             return
 
@@ -309,7 +313,7 @@ def make_server(home: Path, port: int, token: str, opener=None, quicklook=None, 
     """Create the localhost-only ThreadingHTTPServer for project-hub."""
     preview.clear_cache(home)
     if opener is None:
-        opener = lambda p: subprocess.run(["open", p], check=False)
+        opener = lambda p: subprocess.run(["open", p], check=True)
     return _HubServer(
         ("127.0.0.1", port),
         _Handler,
