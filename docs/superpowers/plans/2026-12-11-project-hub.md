@@ -36,6 +36,7 @@ Tasks 1-6 run in order. Task 8 runs in parallel with them against the API contra
 - No network calls, no model calls.
 - Server binds `127.0.0.1` only. UI text is Vietnamese.
 - Do not run `git commit`. Claude commits after verifying each task.
+- `docs/reference_extract.py` is a throwaway script that already parses all three sources on real data. Copy its parsing. Where it disagrees with this plan or a test, the plan and tests win.
 
 ## Data contract
 
@@ -273,7 +274,7 @@ Rules: a pending rename replaces `title`. `File.project` = `rules.folder_project
         d = build.build_data(self.home)
         s = next(s for s in d["sessions"] if s["id"] == "aaa")
         self.assertEqual((s["project"], s["title"], d["pending"]), ("Mới", "Đổi", 2))
-        self.assertEqual(d["projects"][-1], "Chưa phân loại") if "Chưa phân loại" in d["projects"] else None
+        self.assertIn("Mới", d["projects"])
 
     def test_corrupt_store_is_kept(self):
         p = store.data_dir(self.home) / "data.json"; p.parent.mkdir(parents=True, exist_ok=True); p.write_text("{oops")
@@ -298,7 +299,7 @@ Rules:
 - Only Claude sessions that have a main log are applied. Codex and agy entries are removed from pending and listed in `skipped`.
 - Renames are applied even when the IDE is running.
 - Groups: if the IDE is running, leave `state.vscdb` untouched, keep the moves pending, add to `skipped`: `Thoát hẳn Antigravity IDE rồi bấm áp dụng lại để gom nhóm`.
-- Otherwise copy `state.vscdb` to `<data_dir>/backups/state-<YYYYmmdd-HHMMSS>.vscdb` first. The workspace of a session is the `cwd` field of its log; update key `sessionGroups:<cwd>`: remove the id from every group, add it to the group whose name is the project (reverse the aliases: `C-CodeX`→existing `Ccodex` if present), creating `{id: uuid4, name, collapsed: false, sessionIds: []}` if absent. Moving to `Chưa phân loại` only removes it. All other JSON keys and database rows stay byte-for-byte equal in value.
+- Otherwise copy `state.vscdb` to `<data_dir>/backups/state-<YYYYmmdd-HHMMSS>.vscdb` first. Then do the whole read-modify-write inside one `BEGIN IMMEDIATE` transaction and read the value back; raise `RuntimeError` if it differs. Find a session's log with `<home>/.claude/projects/*/<id>.jsonl`. Pick the workspace key in this order: (a) the `sessionGroups:` key whose groups already contain the id; (b) the existing key whose path is the longest prefix of the `cwd` in the log's **first** record that has one (one session records many different `cwd` values); (c) otherwise skip with `Không tìm thấy workspace của phiên <id>` and keep it pending. Never create a new `sessionGroups:` key. In that key: remove the id from every group, add it to the group whose name is the project (reverse the aliases: `C-CodeX`→existing `Ccodex` if present), creating `{id: uuid4, name, collapsed: false, sessionIds: []}` if absent. Moving to `Chưa phân loại` only removes it. All other JSON keys and database rows stay byte-for-byte equal in value.
 - Applied entries are removed from `renames`/`moves`; `choices` stays.
 
 - [ ] **Step 1: Write the failing tests**
@@ -328,9 +329,25 @@ Rules:
         self.assertTrue(Path(r["backup"]).exists())
         apply.restore(self.home, running=False)
         self.assertEqual(self.read_state(), before)
+
+    def test_log_cwd_in_a_subfolder_uses_the_workspace_key(self):
+        # session "bbb" is in no group yet; its first record's cwd is a subfolder, later records move elsewhere
+        store.update(self.home, lambda x: x["moves"].update(bbb="Mới"))
+        r = apply.apply_pending(self.home, running=False)
+        state = self.read_state()
+        self.assertEqual(r["grouped"], 1)
+        self.assertEqual([k for k in state if k.startswith("sessionGroups:")], [f"sessionGroups:{self.workspace}"])
+        self.assertIn("bbb", next(g for g in state[f"sessionGroups:{self.workspace}"] if g["name"] == "Mới")["sessionIds"])
+
+    def test_unknown_workspace_is_skipped(self):
+        store.update(self.home, lambda x: x["moves"].update(ccc="Mới"))   # cwd outside every workspace
+        before = self.read_state()
+        r = apply.apply_pending(self.home, running=False)
+        self.assertEqual(r["grouped"], 0); self.assertEqual(self.read_state(), before)
+        self.assertIn("ccc", store.load(self.home)["moves"])
 ```
 
-`fake_home` must create `state.vscdb` with `ItemTable(key TEXT PRIMARY KEY, value BLOB)`, one `Anthropic.claude-code` row containing a group `Cũ` holding `aaa` plus `hiddenSessionIds: ["z"]`, and one unrelated row. Session `aaa`'s records carry `cwd` = `self.workspace`.
+`fake_home` must create `state.vscdb` with `ItemTable(key TEXT PRIMARY KEY, value BLOB)`, one `Anthropic.claude-code` row containing a group `Cũ` holding `aaa` plus `hiddenSessionIds: ["z"]`, and one unrelated row. Session `aaa`'s records carry `cwd` = `self.workspace`. Session `bbb` (main log, one prompt, some tokens) has first `cwd` = `self.workspace + "/sub/dir"` and a later record with `cwd` = `/somewhere/else`. Session `ccc` has `cwd` = `/somewhere/else` only.
 
 - [ ] **Step 2:** Run. Expected: FAIL. **Step 3:** Implement. **Step 4:** Run. Expected: PASS.
 

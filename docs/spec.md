@@ -17,7 +17,7 @@ Một project lại trải trên nhiều phiên. Cần một trang web trên má
 
 ## Trên web
 
-Bản mẫu bấm được, bố cục đã chốt: `mockup/mockup.html` (dữ liệu thật từ log).
+Bản mẫu bấm được, bố cục đã chốt: `docs/mockup.html`.
 
 Thứ tự trên màn hình, quan trọng nhất ở trên:
 
