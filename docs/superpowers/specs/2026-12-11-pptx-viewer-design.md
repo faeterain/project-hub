@@ -28,7 +28,7 @@ Chọn A vì dùng được phông nhúng trong file và chỉ là một file Ja
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- Các slide xếp dọc, cuộn như xem PDF. Chỉ slide đang ở gần màn hình mới được vẽ (`listOptions.windowed`), để đỡ tốn RAM.
+- Các slide xếp dọc, cuộn như xem PDF. Chỉ slide đang ở gần màn hình mới được vẽ (`listOptions.windowed`). Cuộn hết file nặng nhất (42 slide) hai lượt: tab lên đỉnh 500 MB rồi về 414 MB. Xem từng slide một thì tốn hơn (đỉnh 569 MB, không giảm).
 - Thư viện không mở được file thì khung tự chuyển sang bản Quick Look và ghi một dòng "Đang xem bản dự phòng".
 - Một slide lỗi riêng lẻ thì thư viện để ô báo lỗi tại chỗ, các slide khác vẫn hiện.
 - Giới hạn 50 MB giữ nguyên.
@@ -37,8 +37,9 @@ Chọn A vì dùng được phông nhúng trong file và chỉ là một file Ja
 
 - `vendor/`: thêm bản build cho trình duyệt (`aiden0z-pptx-renderer.browser.es.js`) kèm `LICENSE`, `THIRD_PARTY_NOTICES.md` và thư mục `licenses/` (bên trong có `mtx-decompressor`, giấy phép MPL-2.0). Không sửa mã thư viện, không tải gì lúc chạy.
 - `preview.py`: `.pptx` đổi sang loại `slides`. Thư mục cache gồm `slides.html`, bản sao file `deck.pptx` và file thư viện.
+- Khóa cache thêm loại xem (`đường dẫn|mtime|size|loại`). Nếu không, bản slide và bản Quick Look của cùng một file tranh nhau một thư mục và bản dự phòng luôn lỗi.
 - Tham số mở: `zipLimits: RECOMMENDED_ZIP_LIMITS`, `externalMedia: 'block'`, `pdfjs: false`, `lazySlides: true`, `lazyMedia: true`.
-- Phông: khai `@font-face` cho `Segoe UI` và `Microsoft YaHei` trỏ về `local('Helvetica Neue')`.
+- Phông: khai `@font-face` cho `Segoe UI` và `Microsoft YaHei` trỏ về `local('Helvetica Neue')`. Đã thử trong khung sandbox, chữ Việt hiện đúng.
 - Dự phòng: `slides.html` báo lỗi cho trang chính bằng `postMessage`; trang chính gọi lại `/api/view` kèm cờ yêu cầu bản Quick Look. Cũng chuyển khi quá 20 giây không có phản hồi. Trang chính chỉ nhận tin từ đúng khung đang mở.
 
 ## Nới quyền bảo mật (chỉ cho trang slide)
@@ -53,9 +54,9 @@ Khung vẫn không gọi được ra internet. Địa chỉ file có mã ngẫu 
 
 ## Kiểm tra
 
-- Unit test: `.pptx` ra loại `slides`; CSP của trang slide đúng như trên và CSP của các loại khác không đổi; header CORS chỉ có ở hai file đó.
+- Unit test: `.pptx` ra loại `slides`; dựng bản slide rồi dựng bản Quick Look cho cùng một file, cả hai đều thành công; CSP của trang slide đúng như trên và CSP của các loại khác không đổi; header CORS chỉ có ở hai file đó.
 - Kiểm trên trình duyệt: file mẫu hiện đủ slide; file hỏng thì chuyển sang Quick Look; khung không đọc được `parent.TOKEN` và không gọi được ra ngoài.
-- Chạy lại cả bộ file thật, đo RAM ở chế độ cuộn dọc (số 353 MB ở trên đo khi xem từng slide).
+- Chạy lại cả bộ file thật. Quét xem còn phông nào vừa không nhúng vừa không có trên máy thì thêm vào bảng thay phông.
 
 ## Chưa biết
 
