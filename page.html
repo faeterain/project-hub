@@ -17,7 +17,7 @@
  input[type=search]{width:100%}.tools{width:100%}
  th:nth-child(n+3),tr.s td:nth-child(n+3){display:none}}.draft-toggle{display:flex;align-items:center;gap:6px;color:var(--faint);font-size:13px;margin:0 0 12px}.item .act{flex-wrap:wrap;justify-content:flex-end}.heat{overflow-x:auto}@media(max-width:760px){.item{grid-template-columns:minmax(0,1fr)}.item .act{grid-column:1;grid-row:auto;justify-content:flex-start}.tabs button{padding:8px}.resume{padding:16px}}
 .doc-name{border:0;padding:0;font-weight:500;flex:0 1 auto;min-width:0;text-align:left}.doc-name:hover{background:transparent;text-decoration:underline;text-underline-offset:3px}.doc.old .doc-name{color:var(--muted)}
-dialog.viewer{width:min(1040px,96vw);max-width:none;height:92vh;max-height:none;padding:0;overflow:hidden}dialog.viewer[open]{display:flex;flex-direction:column}.vhead{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}.vhead>div{flex:1;min-width:0}.vhead button{flex:none}.vbody{flex:1;min-height:0;display:grid;place-items:center}.vbody iframe{width:100%;height:100%;border:0;background:#fff}.vbody img{max-width:100%;max-height:100%;object-fit:contain}.vbody p{margin:0;padding:20px;text-align:center}.item .doc-name{justify-self:start;max-width:100%}
+dialog.viewer{width:min(1040px,96vw);max-width:none;height:92vh;max-height:none;padding:0;overflow:hidden}dialog.viewer[open]{display:flex;flex-direction:column}.vhead{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}.vhead>div{flex:1;min-width:0}.vhead button{flex:none}.vbody{flex:1;min-height:0;display:grid;place-items:center}.vbody iframe{width:100%;height:100%;border:0;background:#fff}.vbody img{max-width:100%;max-height:100%;object-fit:contain}.vbody p{margin:0;padding:20px;text-align:center}.vnote{margin:0;padding:6px 16px;border-bottom:1px solid var(--line)}.item .doc-name{justify-self:start;max-width:100%}
 @media(max-width:760px){dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
 </style>
 </head>
@@ -138,23 +138,46 @@ function docList(s){
   if (docs.length > 5) box.append(el("button", {class:"doc-more", text:state.allDocs ? "Thu gọn" : "Xem thêm " + (docs.length - 5) + " tài liệu", on:function(e){ e.stopPropagation(); state.allDocs = !state.allDocs; render(); }}));
   return box;
 }
-function changeOpen(path){ api("/api/open", {path:path}).catch(function(e){ alert("Không mở được tài liệu: " + e.message); }); }
 function openViewer(f){
   var name = base(f.path), body = el("div", {class:"vbody"}, el("p", {class:"sub", role:"status", text:"Đang mở tài liệu…"}));
   var close = el("button", {text:"Đóng", on:function(){ dlg.close(); }});
   var dlg = el("dialog", {class:"viewer", "aria-label":name},
     el("div", {class:"vhead"}, el("div", {}, el("h2", {class:"clip", text:name}), el("div", {class:"sub clip", text:f.short})),
-      el("button", {text:"Mở bằng app", on:function(){ changeOpen(f.path); }}), close),
+      el("button", {text:"Mở bằng app", on:openInApp}), close),
     body);
-  dlg.onclose = function(){ dlg.remove(); };
+  var timer, onMessage;
+  function stopWaiting(){ clearTimeout(timer); removeEventListener("message", onMessage); }
+  function say(text, role){ body.textContent = ""; body.append(el("p", {class:"sub", role:role, text:text})); }
+  // closing frees the viewer's memory once the real app has the file
+  function openInApp(){
+    api("/api/open", {path:f.path}).then(function(){ dlg.close(); }).catch(function(e){ alert("Không mở được tài liệu: " + e.message); });
+  }
+  function load(fallback){
+    api("/api/view", {path:f.path, fallback:fallback}).then(function(r){
+      if (!dlg.isConnected) return;
+      var frame = {src:r.url, title:name};
+      // a PDF viewer does not start inside a sandboxed frame; every other kind stays isolated
+      if (r.kind !== "pdf") frame.sandbox = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
+      var view = r.kind === "image" ? el("img", {src:r.url, alt:name}) : el("iframe", frame);
+      body.textContent = "";
+      if (fallback) dlg.insertBefore(el("p", {class:"vnote sub", role:"status", text:"Đang xem bản dự phòng (Quick Look), màu và chi tiết có thể khác."}), body);
+      body.append(view);
+      if (r.kind === "slides") awaitSlides(view);
+    }).catch(function(e){ say("Không xem được: " + e.message, "alert"); });
+  }
+  function awaitSlides(view){
+    function useFallback(){ stopWaiting(); say("Đang mở bản dự phòng…", "status"); load(true); }
+    onMessage = function(e){
+      if (e.source !== view.contentWindow || !e.data) return;
+      if (e.data.pptx === "ok") stopWaiting();
+      else if (e.data.pptx === "failed") useFallback();
+    };
+    addEventListener("message", onMessage);
+    timer = setTimeout(useFallback, 20000);
+  }
+  dlg.onclose = function(){ stopWaiting(); dlg.remove(); };
   document.body.append(dlg); dlg.showModal(); close.focus();
-  api("/api/view", {path:f.path}).then(function(r){
-    var frame = {src:r.url, title:name};
-    // a PDF viewer does not start inside a sandboxed frame; every other kind stays isolated
-    if (r.kind !== "pdf") frame.sandbox = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
-    body.textContent = "";
-    body.append(r.kind === "image" ? el("img", {src:r.url, alt:name}) : el("iframe", frame));
-  }).catch(function(e){ body.textContent = ""; body.append(el("p", {role:"alert", text:"Không xem được: " + e.message})); });
+  load(false);
 }
 function fileItem(f, canMark){
   var act = el("span", {class:"act"}, pinButton(f));

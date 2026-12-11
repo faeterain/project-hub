@@ -1,5 +1,5 @@
 """Browser check of page.html against a real server on a fake home. Run: python3 -m tests.ui_check <screenshot dir>"""
-import json, sys, tempfile, threading
+import json, shutil, sys, tempfile, threading
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -23,6 +23,105 @@ CONTRAST = """() => {
   return [...new Set(bad)].slice(0, 8);
 }"""
 EVIL = "<img src=x onerror=alert(1)>"
+FIXTURE = Path(__file__).parent / "fixtures/two_slides.pptx"
+NOTE = "text=Đang xem bản dự phòng"
+
+
+def list_files(home, paths) -> None:
+    """Make the fake session mention these files so the hub is allowed to show them."""
+    with (home / ".claude/projects/p/aaa.jsonl").open("a", encoding="utf-8") as f:
+        for i, path in enumerate(paths):
+            f.write(json.dumps({"type": "assistant", "timestamp": "2026-12-11T04:02:00Z", "message": {"id": f"m{i}{path.name}", "content": [
+                {"type": "tool_use", "name": "Write", "input": {"file_path": str(path)}}]}}) + "\n")
+
+
+def fake_quicklook(src: str, outdir: str) -> None:
+    if Path(src).name == "dead.pptx":
+        return
+    d = Path(outdir) / "x.qlpreview"
+    d.mkdir(parents=True)
+    (d / "Preview.html").write_text("<p>quick look version</p>", encoding="utf-8")
+
+
+def check_slides(browser, url, decks, opened, out) -> None:
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, alerts, external, views = [], [], [], []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("dialog", lambda d: (alerts.append(d.message), d.dismiss()))
+    page.on("request", lambda r: views.append(r.url) if r.url.endswith("/api/view") else
+            None if r.url.startswith((url, "blob:", "data:")) else external.append(r.url))
+    page.clock.install()
+    page.goto(url)
+    page.wait_for_selector("nav button")
+    page.click("nav button:has-text('C-CodeX')")
+    page.wait_for_selector("tr.s")
+
+    def open_doc(name):
+        # the list shows five documents until it is expanded
+        if not page.locator(f".doc-name:has-text('{name}')").count():
+            if not page.locator(".doc-more").count():
+                page.click("tr.s >> nth=0")
+            if not page.locator(f".doc-name:has-text('{name}')").count():
+                page.click(".doc-more >> nth=0")
+        page.click(f".doc-name:has-text('{name}') >> nth=0")
+
+    def close_viewer():
+        page.locator("dialog.viewer button:has-text('Đóng')").click()
+        page.wait_for_selector("dialog.viewer", state="detached", timeout=3000)
+
+    frame = page.frame_locator("dialog.viewer iframe")
+
+    open_doc("deck.pptx")
+    frame.get_by_text("Slide một").first.wait_for(timeout=15000)
+    inner = page.locator("dialog.viewer iframe").element_handle().content_frame()
+    reach = inner.evaluate("() => { try { return String(parent.TOKEN) } catch (e) { return 'blocked' } }")
+    assert reach == "blocked", f"slides can read the page: {reach}"
+    page.evaluate("postMessage({pptx: 'failed'}, '*')")
+    page.wait_for_timeout(500)
+    assert not page.locator(NOTE).count(), "a message from another window triggered the fallback"
+    page.screenshot(path=f"{out}/slides.png")
+    page.locator("dialog.viewer button:has-text('Mở bằng app')").click()
+    page.wait_for_selector("dialog.viewer", state="detached", timeout=3000)
+    assert opened[-1] == str(decks["deck"]), opened
+
+    open_doc("broken.pptx")
+    page.wait_for_selector(NOTE, timeout=15000)
+    frame.get_by_text("quick look version").wait_for()
+    page.screenshot(path=f"{out}/slides_fallback.png")
+    close_viewer()
+
+    open_doc("dead.pptx")
+    page.wait_for_selector("text=Không xem được", timeout=15000)
+    page.locator("dialog.viewer button:has-text('Mở bằng app')").click()
+    page.wait_for_selector("dialog.viewer", state="detached", timeout=3000)
+    assert opened[-1] == str(decks["dead"]), opened
+
+    # a deck that never finishes loading: the fallback comes after the timeout, and not after closing
+    page.context.route("**/deck.pptx", lambda r: None)
+    open_doc("deck.pptx")
+    page.wait_for_selector("dialog.viewer iframe")
+    page.clock.fast_forward(21000)
+    page.wait_for_selector(NOTE, timeout=15000)
+    close_viewer()
+    open_doc("deck.pptx")
+    page.wait_for_selector("dialog.viewer iframe")
+    close_viewer()
+    before = len(views)
+    page.clock.fast_forward(21000)
+    page.wait_for_timeout(500)
+    assert len(views) == before, "closing the viewer left the timeout running"
+    page.context.unroute("**/deck.pptx")
+    assert not (errors or alerts or external), (errors, alerts, external)
+
+    open_doc("gone.pptx")
+    frame.get_by_text("Slide một").first.wait_for(timeout=15000)
+    decks["gone"].unlink()
+    page.locator("dialog.viewer button:has-text('Mở bằng app')").click()
+    page.wait_for_timeout(800)
+    assert alerts and page.locator("dialog.viewer").count() == 1, "a failed open must keep the viewer and say why"
+    assert not errors, errors
+    page.close()
+    print("slides ok")
 
 
 def main(out: str) -> None:
@@ -35,8 +134,14 @@ def main(out: str) -> None:
         with (home / ".claude/projects/p/aaa.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"type": "assistant", "timestamp": "2026-12-11T04:01:00Z", "message": {"id": "evil", "content": [
                 {"type": "tool_use", "name": "Write", "input": {"file_path": str(evil)}}]}}) + "\n")
+        decks = {n: home / f"Work/CCodex/{n}.pptx" for n in ("deck", "broken", "dead", "gone")}
+        for name in ("deck", "gone"):
+            shutil.copyfile(FIXTURE, decks[name])
+        for name in ("broken", "dead"):
+            decks[name].write_bytes(b"not a zip " + name.encode())
+        list_files(home, decks.values())
         opened = []
-        srv = server.make_server(home, 0, "t0ken", opener=opened.append)
+        srv = server.make_server(home, 0, "t0ken", opener=opened.append, quicklook=fake_quicklook)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{srv.server_address[1]}/"
         with sync_playwright() as p:
@@ -93,6 +198,7 @@ def main(out: str) -> None:
                 print(name, "| errors:", errors, "| alerts:", alerts, "| external:", external, "| overflow:", over, "| low contrast:", low)
                 assert not (errors or alerts or external or low) and over <= 0
                 page.close()
+            check_slides(browser, url, decks, opened, out)
             browser.close()
         srv.shutdown()
     print("UI check passed")
