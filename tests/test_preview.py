@@ -1,0 +1,267 @@
+import http.client
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import preview
+import server
+import store
+from tests.fake_home import make_home, write_jsonl
+
+
+class PreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = make_home(Path(self.tmp.name))
+        self.work = self.home / "Work/CCodex"
+        self.token = "preview-secret-token"
+
+        self.ql_calls: list[str] = []
+        self.png_calls: list[tuple[str, str]] = []
+        self.ql_mode = "ok"
+        self.png_fail_name = ""
+
+        # Seed one file of every supported extension + .drawio + oversize
+        self.files = {
+            "md": self.work / "doc.md",
+            "html": self.work / "page.html",
+            "csv": self.work / "data.csv",
+            "pdf": self.work / "manual.pdf",
+            "png": self.work / "shot.png",
+            "docx": self.work / "spec.docx",
+            "xlsx": self.work / "sheet.xlsx",
+            "pptx": self.work / "deck.pptx",
+            "drawio": self.work / "arch.drawio",
+            "big": self.work / "huge.pdf",
+        }
+        self.files["md"].write_text("# Title\n\n</script><script>alert(1)</script>\n\n[x](https://a.test)\n", encoding="utf-8")
+        self.files["html"].write_text("<h1>Hi</h1>", encoding="utf-8")
+        self.files["csv"].write_text("a,b\n1,<tag>\n", encoding="utf-8")
+        self.files["pdf"].write_bytes(b"%PDF-1.4\n")
+        self.files["png"].write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.files["docx"].write_bytes(b"docx-bytes")
+        self.files["xlsx"].write_bytes(b"xlsx-bytes")
+        self.files["pptx"].write_bytes(b"pptx-bytes")
+        self.files["drawio"].write_text("<mxfile/>", encoding="utf-8")
+        self.files["big"].write_bytes(b"0")
+        os.truncate(self.files["big"], preview.MAX_FILE_BYTES + 1)
+
+        write_jsonl(
+            self.home / ".claude/projects/p/viewer-sess.jsonl",
+            [
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-11T04:00:00Z",
+                    "cwd": str(self.work),
+                    "message": {"role": "user", "content": "Xem tài liệu"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T04:01:00Z",
+                    "message": {
+                        "id": "mv1",
+                        "usage": {"input_tokens": 20, "output_tokens": 10},
+                        "content": [
+                            {"type": "tool_use", "name": "Write", "input": {"file_path": str(p)}}
+                            for p in self.files.values()
+                        ],
+                    },
+                },
+            ],
+        )
+
+        # Stale cache entry that make_server must delete on start
+        stale = store.data_dir(self.home) / "preview/stale-entry"
+        stale.mkdir(parents=True, exist_ok=True)
+        (stale / "Preview.html").write_text("stale", encoding="utf-8")
+
+        def fake_ql(src: str, outdir: str) -> None:
+            self.ql_calls.append(src)
+            if self.ql_mode == "fail":
+                raise RuntimeError("ql failed")
+            if self.ql_mode == "empty":
+                return
+            ql_dir = Path(outdir) / f"{Path(src).name}.qlpreview"
+            ql_dir.mkdir(parents=True, exist_ok=True)
+            if src.endswith(".pptx"):
+                (ql_dir / "Preview.html").write_text(
+                    '<link rel="stylesheet" href="Preview.css">'
+                    '<img src="Attachment1.pdf"><img src="Attachment2.pdf">',
+                    encoding="utf-8",
+                )
+                (ql_dir / "Preview.css").write_text(
+                    "body{background:url(Attachment1.pdf)}", encoding="utf-8"
+                )
+                (ql_dir / "Attachment1.pdf").write_bytes(b"%PDF-att1")
+                (ql_dir / "Attachment2.pdf").write_bytes(b"%PDF-att2")
+            else:
+                (ql_dir / "Preview.html").write_text("<p>office</p>", encoding="utf-8")
+
+        def fake_png(pdf: str, png: str) -> None:
+            self.png_calls.append((pdf, png))
+            if self.png_fail_name and Path(pdf).name == self.png_fail_name:
+                raise RuntimeError("sips failed")
+            Path(png).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        self.srv = server.make_server(
+            self.home, 0, self.token, opener=lambda p: None, quicklook=fake_ql, to_png=fake_png
+        )
+        self.assertFalse(stale.exists())
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=2)
+
+    def _raw_req(self, method: str, path: str, body=None, token: str | None = "DEFAULT", host: str | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Host": host or f"127.0.0.1:{self.port}"}
+        if token == "DEFAULT":
+            headers["X-Hub-Token"] = self.token
+        elif token is not None:
+            headers["X-Hub-Token"] = token
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, hdrs, raw
+
+    def _view(self, path: Path):
+        status, _, raw = self._raw_req("POST", "/api/view", {"path": str(path)})
+        return status, json.loads(raw.decode("utf-8"))
+
+    def test_each_kind_and_headers(self):
+        expected = [
+            ("md", "markdown", "markdown.html", True, True),
+            ("html", "html", "page.html", True, False),
+            ("csv", "text", "text.html", True, False),
+            ("pdf", "pdf", "document.pdf", False, False),
+            ("png", "image", "image.png", False, False),
+            ("docx", "office", "Preview.html", True, False),
+            ("xlsx", "office", "Preview.html", True, False),
+            ("pptx", "office", "Preview.html", True, False),
+        ]
+        for key, kind, name, has_csp, is_md in expected:
+            st, body = self._view(self.files[key])
+            self.assertEqual(st, 200, key)
+            self.assertEqual(body["kind"], kind)
+            self.assertTrue(body["url"].endswith(f"/{name}"), body)
+            self.assertNotIn(self.token, body["url"])
+
+            # /view requires no token
+            vst, hdrs, vraw = self._raw_req("GET", body["url"], token=None)
+            self.assertEqual(vst, 200)
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+            if has_csp:
+                csp = hdrs.get("content-security-policy", "")
+                self.assertIn("connect-src 'none'", csp)
+                self.assertIn("form-action 'none'", csp)
+                self.assertIn("base-uri 'none'", csp)
+                if is_md:
+                    self.assertIn("allow-popups allow-popups-to-escape-sandbox", csp)
+                else:
+                    self.assertTrue(csp.startswith("sandbox allow-scripts;"))
+                    self.assertNotIn("allow-popups", csp)
+            else:
+                self.assertNotIn("content-security-policy", hdrs)
+
+            if key == "csv":
+                self.assertIn(b"&lt;tag&gt;", vraw)
+                self.assertIn(b"<pre>", vraw)
+            if key == "md":
+                text = vraw.decode("utf-8")
+                # Only the closing tags of our two inline <script> blocks exist
+                self.assertEqual(text.lower().count("</script>"), 2)
+                self.assertIn("\\u003c/script>", text)
+                self.assertIn("markdownit", text)
+
+    def test_errors_404_415_413_and_500_no_leftover_cache(self):
+        unlisted = self.work / "unlisted.md"
+        unlisted.write_text("# secret", encoding="utf-8")
+        self.assertEqual(self._view(unlisted)[0], 404)
+
+        st415, body415 = self._view(self.files["drawio"])
+        self.assertEqual(st415, 415)
+        self.assertEqual(body415, {"error": "Chưa xem được loại file này"})
+
+        st413, body413 = self._view(self.files["big"])
+        self.assertEqual(st413, 413)
+        self.assertEqual(body413, {"error": "File lớn hơn 50 MB"})
+
+        self.ql_mode = "fail"
+        st500, body500 = self._view(self.files["docx"])
+        self.assertEqual(st500, 500)
+        self.assertEqual(body500, {"error": "Không chuyển được file này"})
+        preview_root = store.data_dir(self.home) / "preview"
+        leftovers = list(preview_root.iterdir()) if preview_root.exists() else []
+        self.assertEqual(leftovers, [])
+
+    def test_cache_reused_across_views(self):
+        st1, _ = self._view(self.files["docx"])
+        st2, _ = self._view(self.files["docx"])
+        self.assertEqual((st1, st2), (200, 200))
+        self.assertEqual(len(self.ql_calls), 1)
+
+    def test_pptx_rewrites_attachments_and_tolerates_single_failure(self):
+        self.png_fail_name = "Attachment2.pdf"
+        st, body = self._view(self.files["pptx"])
+        self.assertEqual(st, 200)
+        _, _, html_raw = self._raw_req("GET", body["url"], token=None)
+        html_txt = html_raw.decode("utf-8")
+        self.assertIn("Attachment1.png", html_txt)
+        self.assertIn("Attachment2.pdf", html_txt)
+
+        css_url = body["url"].rsplit("/", 1)[0] + "/Preview.css"
+        cst, chdrs, css_raw = self._raw_req("GET", css_url, token=None)
+        self.assertEqual(cst, 200)
+        self.assertIn("text/css", chdrs["content-type"])
+        self.assertIn("Attachment1.png", css_raw.decode("utf-8"))
+
+    def test_view_security_traversal_unknown_symlink_and_host(self):
+        st, body = self._view(self.files["html"])
+        self.assertEqual(st, 200)
+        ticket = body["url"].split("/")[2]
+
+        self.assertEqual(self._raw_req("GET", f"/view/{ticket}/../x", token=None)[0], 404)
+        self.assertEqual(self._raw_req("GET", f"/view/{ticket}/%2e%2e/x", token=None)[0], 404)
+        self.assertEqual(self._raw_req("GET", "/view/no-such-ticket/page.html", token=None)[0], 404)
+        self.assertEqual(self._raw_req("GET", body["url"], token=None, host="evil.test")[0], 403)
+        self.assertEqual(self._raw_req("POST", "/api/view", {"path": str(self.files["html"])}, token=None)[0], 403)
+
+        # Symlink inside ticket directory must 404
+        with self.srv.tickets_lock:
+            cache_dir = self.srv.tickets[ticket]
+        (cache_dir / "leak.html").symlink_to("/etc/passwd")
+        self.assertEqual(self._raw_req("GET", f"/view/{ticket}/leak.html", token=None)[0], 404)
+
+    def test_default_subprocesses_use_no_shell_and_timeout(self):
+        with mock.patch("preview.subprocess.run") as run_mock:
+            preview.default_quicklook("/a/b c.docx", "/tmp/out")
+            preview.default_to_png("/tmp/a.pdf", "/tmp/a.png")
+        self.assertEqual(run_mock.call_count, 2)
+        c1, c2 = run_mock.call_args_list
+        self.assertEqual(c1.args[0], ["qlmanage", "-p", "-o", "/tmp/out", "/a/b c.docx"])
+        self.assertEqual(c1.kwargs["timeout"], 40)
+        self.assertFalse(c1.kwargs.get("shell", False))
+        self.assertEqual(c2.args[0], ["sips", "-s", "format", "png", "/tmp/a.pdf", "--out", "/tmp/a.png"])
+        self.assertEqual(c2.kwargs["timeout"], 40)
+
+
+if __name__ == "__main__":
+    unittest.main()

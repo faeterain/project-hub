@@ -1,14 +1,17 @@
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import stat
 from pathlib import Path
+import secrets
+import shutil
+import stat
 import subprocess
 import threading
 from urllib.parse import urlsplit
 
 import apply
 import build
+import preview
 import scan
 import store
 
@@ -18,12 +21,16 @@ _PAGE_PATH = Path(__file__).resolve().parent / "page.html"
 class _HubServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
-    def __init__(self, server_address, RequestHandlerClass, home: Path, token: str, opener):
+    def __init__(self, server_address, RequestHandlerClass, home: Path, token: str, opener, quicklook, to_png):
         self.home = home
         self.token = token
         self.opener = opener
+        self.quicklook = quicklook
+        self.to_png = to_png
         self.last_data: dict | None = None
         self.data_lock = threading.Lock()
+        self.tickets: dict[str, Path] = {}
+        self.tickets_lock = threading.Lock()
         super().__init__(server_address, RequestHandlerClass)
 
 
@@ -110,7 +117,67 @@ class _Handler(BaseHTTPRequestHandler):
                 "ide_running": apply.ide_running(),
             })
             return
+        if path.startswith("/view/"):
+            self._serve_view(path)
+            return
         self._send_json(404, {"error": "Not found"})
+
+    def _is_allowed_doc(self, fp: str) -> bool:
+        with self.server.data_lock:
+            data = self.server.last_data
+            if data is None:
+                data = build.build_data(self.server.home)
+                self.server.last_data = data
+        allowed = {
+            f["path"]
+            for s in data.get("sessions", [])
+            for f in s.get("files", [])
+            if f["path"].lower().endswith(scan.DOC_EXTS)
+        }
+        try:
+            path_obj = Path(fp)
+            mode = path_obj.stat().st_mode
+            safe_file = not path_obj.is_symlink() and stat.S_ISREG(mode) and not (mode & 0o111)
+        except (OSError, ValueError):
+            safe_file = False
+        return fp in allowed and safe_file
+
+    def _serve_view(self, path: str) -> None:
+        rest = path[len("/view/"):]
+        ticket, sep, raw_name = rest.partition("/")
+        if not ticket or not sep or not raw_name:
+            self._send_json(404, {"error": "Not found"})
+            return
+        with self.server.tickets_lock:
+            cache_dir = self.server.tickets.get(ticket)
+        if cache_dir is None:
+            self._send_json(404, {"error": "Not found"})
+            return
+        resolved = preview.resolve_view_file(cache_dir, raw_name)
+        if resolved is None:
+            self._send_json(404, {"error": "Not found"})
+            return
+        file_path, rel_name = resolved
+        try:
+            size = file_path.stat().st_size
+            f = file_path.open("rb")
+        except OSError:
+            self._send_json(404, {"error": "Not found"})
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", preview.content_type_for(rel_name))
+            self.send_header("Content-Length", str(size))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            csp = preview.csp_for(self.headers.get("Host", ""), ticket, rel_name)
+            if csp is not None:
+                self.send_header("Content-Security-Policy", csp)
+            self.end_headers()
+            shutil.copyfileobj(f, self.wfile)
+        finally:
+            f.close()
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
@@ -186,28 +253,38 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(fp, str) or not fp:
                 self._send_json(400, {"error": "Expected path (str)"})
                 return
-            with self.server.data_lock:
-                data = self.server.last_data
-                if data is None:
-                    data = build.build_data(home)
-                    self.server.last_data = data
-            allowed = {
-                f["path"]
-                for s in data.get("sessions", [])
-                for f in s.get("files", [])
-                if f["path"].lower().endswith(scan.DOC_EXTS)
-            }
-            try:
-                path_obj = Path(fp)
-                mode = path_obj.stat().st_mode
-                safe_file = not path_obj.is_symlink() and stat.S_ISREG(mode) and not (mode & 0o111)
-            except (OSError, ValueError):
-                safe_file = False
-            if fp not in allowed or not safe_file:
+            if not self._is_allowed_doc(fp):
                 self._send_json(404, {"error": "Document not in listed sessions"})
                 return
             self.server.opener(fp)
             self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/view":
+            fp = body.get("path")
+            if not isinstance(fp, str) or not fp:
+                self._send_json(400, {"error": "Expected path (str)"})
+                return
+            if not self._is_allowed_doc(fp):
+                self._send_json(404, {"error": "Không tìm thấy file trong danh sách"})
+                return
+            try:
+                cache_dir, kind, name = preview.build_preview(
+                    home, fp, quicklook=self.server.quicklook, to_png=self.server.to_png
+                )
+            except preview.UnsupportedTypeError:
+                self._send_json(415, {"error": "Chưa xem được loại file này"})
+                return
+            except preview.FileTooLargeError:
+                self._send_json(413, {"error": "File lớn hơn 50 MB"})
+                return
+            except preview.PreviewBuildError:
+                self._send_json(500, {"error": "Không chuyển được file này"})
+                return
+            ticket = secrets.token_urlsafe(24)
+            with self.server.tickets_lock:
+                self.server.tickets[ticket] = cache_dir
+            self._send_json(200, {"url": f"/view/{ticket}/{name}", "kind": kind})
             return
 
         if path == "/api/stop":
@@ -222,8 +299,17 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
 
-def make_server(home: Path, port: int, token: str, opener=None) -> ThreadingHTTPServer:
+def make_server(home: Path, port: int, token: str, opener=None, quicklook=None, to_png=None) -> ThreadingHTTPServer:
     """Create the localhost-only ThreadingHTTPServer for project-hub."""
+    preview.clear_cache(home)
     if opener is None:
         opener = lambda p: subprocess.run(["open", p], check=False)
-    return _HubServer(("127.0.0.1", port), _Handler, home, token, opener)
+    return _HubServer(
+        ("127.0.0.1", port),
+        _Handler,
+        home,
+        token,
+        opener,
+        quicklook or preview.default_quicklook,
+        to_png or preview.default_to_png,
+    )

@@ -29,6 +29,7 @@ def main(out: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         home = make_home(Path(tmp))
         store.update(home, lambda x: x["renames"].update(aaa=EVIL))
+        (home / "Work/CCodex/plan.md").write_text(f"# Plan\n\n|a|b|\n|-|-|\n|1|2|\n\n{EVIL}\n", encoding="utf-8")
         opened = []
         srv = server.make_server(home, 0, "t0ken", opener=opened.append)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -62,6 +63,17 @@ def main(out: str) -> None:
                 page.wait_for_selector(".pins .item")
                 over = page.evaluate("document.documentElement.scrollWidth - innerWidth")
                 low = page.evaluate(CONTRAST)
+                page.click(".doc-name:has-text('plan.md') >> nth=0")
+                doc = page.frame_locator("dialog.viewer iframe")
+                doc.locator("table").wait_for()
+                assert doc.locator("h1").inner_text() == "Plan"
+                assert doc.locator("img[src=x]").count() == 0, "raw HTML in markdown became HTML"
+                frame = page.locator("dialog.viewer iframe").element_handle().content_frame()
+                reach = frame.evaluate("() => { try { return String(parent.TOKEN) } catch (e) { return 'blocked' } }")
+                assert reach == "blocked", f"document can read the page: {reach}"
+                page.screenshot(path=f"{out}/{name}_viewer.png")
+                page.keyboard.press("Escape")
+                page.wait_for_selector("dialog.viewer", state="detached", timeout=3000)  # closing must remove the frame
                 for tab in (1, 2):
                     page.click(f".tabs button >> nth={tab}")
                     page.screenshot(path=f"{out}/{name}_tab{tab}.png")

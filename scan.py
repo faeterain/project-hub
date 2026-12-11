@@ -6,13 +6,15 @@ import re
 import sqlite3
 import tempfile
 
+import found
+
 DOC_EXTS = (".md", ".html", ".docx", ".pptx", ".xlsx", ".pdf", ".drawio", ".png", ".csv")
 PROMPT_SKIP = ("<", "Base directory", "This session is being", "Caveat:", "[Request")
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
 URL_SKIP_RE = re.compile(r"localhost|127\.0\.0\.1|example\.|schemas?\.|definite\.app|claude\.com/claude-code|\$|\{|<")
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
-CACHE_VERSION = 2  # bump when parsing changes, so cached sessions are parsed again
+CACHE_VERSION = 3  # bump when parsing changes, so cached sessions are parsed again
 
 
 def _iso_utc(ts: str) -> datetime | None:
@@ -31,9 +33,10 @@ def _text_of(content) -> str:
     return " ".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
 
 
-def _parse_claude_main(path: Path) -> dict | None:
-    ai_title = custom_title = model = cwd = ""
+def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
+    ai_title = custom_title = model = cwd = last_cwd = ""
     prompts, files, urls, seen, times = [], {}, {}, set(), []
+    candidates: dict[str, str] = {}
     tokens = chars = 0
     last_ts = ""
 
@@ -60,8 +63,11 @@ def _parse_claude_main(path: Path) -> dict | None:
             if o.get("isSidechain"):
                 continue
 
-            if not cwd and isinstance(o.get("cwd"), str) and o["cwd"]:
-                cwd = o["cwd"]
+            if isinstance(o.get("cwd"), str) and o["cwd"]:
+                last_cwd = o["cwd"]
+                if not cwd:
+                    cwd = last_cwd
+            rec_cwd = last_cwd
 
             ts_raw = o.get("timestamp")
             if isinstance(ts_raw, str) and ts_raw:
@@ -106,16 +112,29 @@ def _parse_claude_main(path: Path) -> dict | None:
                         seen.add(mid)
                     use = m.get("usage") or {}
                     tokens += sum((use.get(k, 0) or 0) for k in TOKEN_KEYS)
+                found.collect_candidates(t, rec_cwd, home, last_ts, candidates)
                 for b in c if isinstance(c, list) else []:
-                    if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in ("Write", "Edit"):
-                        fp = (b.get("input") or {}).get("file_path", "")
+                    if not isinstance(b, dict) or b.get("type") != "tool_use":
+                        continue
+                    bname = b.get("name")
+                    binp = b.get("input") or {}
+                    if bname in ("Write", "Edit"):
+                        fp = binp.get("file_path", "")
                         if isinstance(fp, str) and fp.lower().endswith(DOC_EXTS):
                             files[fp] = last_ts
+                    elif bname == "Bash":
+                        cmd = binp.get("command", "")
+                        if isinstance(cmd, str):
+                            found.collect_candidates(cmd, rec_cwd, home, last_ts, candidates)
 
     if not prompts or not times or not tokens:
         return None
 
     times.sort()
+    start_ts, end_ts = times[0].timestamp(), times[-1].timestamp()
+    for norm, at in candidates.items():
+        if found.is_session_file(norm, start_ts, end_ts) and at >= files.get(norm, ""):
+            files[norm] = at
     work = sum(sec for a, b in zip(times, times[1:]) if 0 <= (sec := (b - a).total_seconds()) < 300)
     name = custom_title or ai_title or prompts[0][:70]
     head = (name + " " + " ".join(prompts[:3])).strip()
@@ -157,7 +176,7 @@ def scan_claude(home: Path, cache: dict) -> list[dict]:
         if isinstance(cached, list) and len(cached) == 3 and cached[0] == st.st_mtime and cached[1] == st.st_size:
             sess = cached[2]
         else:
-            sess = _parse_claude_main(path)
+            sess = _parse_claude_main(path, home=home)
             cache[key] = [st.st_mtime, st.st_size, sess]
         if sess is not None:
             sessions.append(sess)
