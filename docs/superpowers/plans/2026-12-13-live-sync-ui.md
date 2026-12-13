@@ -46,12 +46,12 @@
 - Modify: `page.html`, `tests/ui_check.py`
 
 **Interfaces:**
-- Consumes: `GET /api/version` -> `{version}`; `GET /api/data` -> data plus `version` (backend plan Task 5). Existing page functions `load()`, `render()`, `api()`, `state`, `DATA`, `openViewer`.
+- Consumes: `GET /api/version` -> `{version, stale}`; `GET /api/data` -> data plus `version` (backend plan Task 5). Existing page functions `load()`, `render()`, `api()`, `state`, `DATA`, `openViewer`.
 - Produces (global functions and vars in `page.html`):
   - `var dataVersion = 0`, `var pendingData = null`.
   - `function isReading(): boolean` is true when a `dialog.viewer` is open, or `state.open` is set (a session is expanded), or `hoverList` is true (pointer inside the sessions table or doc lists, tracked with `mouseenter`/`mouseleave` on `main`'s list containers).
   - `function applyData(data)` assigns `DATA`, `projects`, `pins`, `pending`, `warnings`, keeps `state.project` valid, then re-renders preserving: `window.scrollY`, `main.scrollTop`, search input value and focus with caret, `state.open`.
-  - `function startSync()` sets a 5 s `setInterval`: skips when `document.hidden`, fetches `/api/version`, on a higher number fetches `/api/data`. If `isReading()` then `pendingData = data` and `showToast("Có cập nhật mới", [{text:"Cập nhật", on: flushPending}])`, else `applyData(data)`.
+  - `function startSync()` sets a 5 s `setInterval`: skips when `document.hidden`, fetches `/api/version`, when the number differs from the loaded one (`!=`, never `>`) fetches `/api/data`; a `stale: true` reply shows that the data is not being refreshed. If `isReading()` then `pendingData = data` and `showToast("Có cập nhật mới", [{text:"Cập nhật", on: flushPending}])`, else `applyData(data)`.
   - `function flushPending()` applies `pendingData`, hides the toast. It is also called when reading ends (viewer `close` event, `mouseleave` of a list, a session collapsing) and on `visibilitychange` to visible.
   - `function showToast(text: string, actions: {text: string, on: () => void}[])` and `function hideToast()`: one `div#toast[role=status]` fixed bottom-right, replaced if one exists, with a close button labelled "Đóng thông báo". Style with existing CSS variables (`--panel`, `--line`, `--text`).
   - `function getSessionFiles(s): Promise<file[]>` returns `Promise.resolve(s.files)` and `function getSessionUrls(s)` likewise. All code that reads `s.files` or `s.urls` for display goes through them from now on (Task 7 swaps their bodies).
@@ -162,7 +162,8 @@
 **Interfaces:**
 - Consumes: `/api/sessions`, `/api/session/<id>`, `/api/docs`, `/api/links`, `/api/changes` (backend plan Task 6 and 5).
 - Produces: `listing.pinned_files(data: dict) -> list[dict]` returns, for each pin `{project, path}`, the file item (`path, short, at, project, old, draft`) found in any session's files, skipping pins whose file is not listed. `GET /api/meta` (token) -> `{"version", "projects", "pins", "pinned", "folders", "pending", "warnings"}`.
-- Produces in `page.html`: `loadAll()` replaces the `/api/data` call: fetch `/api/meta`, then page through `/api/sessions?limit=200&cursor=` until `next_cursor` is null, assigning `DATA` (summaries with `n_files`, `n_urls`, no `files` or `urls`). The sync loop (Task 1) on a higher version calls `/api/changes?since=<dataVersion>` and refetches only `changed` session summaries (merge by id, drop `removed`), plus `/api/meta`, then applies with the same reading rule.
+- Produces in `page.html`: `loadAll()` replaces the `/api/data` call: fetch `/api/meta`, then page through `/api/sessions?limit=200&cursor=` until `next_cursor` is null, assigning `DATA` (summaries with `n_files`, `n_urls`, no `files` or `urls`). The sync loop (Task 1) on a different version calls `/api/changes?since=<dataVersion>` and refetches only `changed` session summaries (merge by id, drop `removed`), plus `/api/meta`, then applies with the same reading rule.
+- Paginated walks over `/api/sessions`, `/api/docs` and `/api/links` use offset cursors: if a page returns a different `version` than the first one, restart the walk.
 - `getSessionFiles(s)` and `getSessionUrls(s)` now fetch `/api/session/<id>` once per session and per version and cache the result in a `Map`, invalidated when that session id appears in `changed`.
 - Docs and Links tabs call `/api/docs` and `/api/links` with the current filters (`project`, `drafts`, `from`, `to`, `tool`, `q`) and render the first 50 with a `Tải thêm` button that fetches `next_cursor`. Header counts use the `total` fields. The pinned card renders `pinned`.
 - `/api/data` stays in the server for a release but no page code calls it.
