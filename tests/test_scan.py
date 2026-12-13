@@ -2,6 +2,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import scan
 from tests.fake_home import make_home
@@ -27,6 +28,23 @@ class ClaudeScan(unittest.TestCase):
         log = self.home / ".claude/projects/p/aaa.jsonl"
         log.write_text(log.read_text(encoding="utf-8") + '{"type":"user","mess', encoding="utf-8")
         self.assertEqual(next(s for s in scan.scan_claude(self.home, {}) if s["id"] == "aaa")["turns"], 2)
+
+    def test_api_request_lines_are_not_json_decoded(self):
+        log = self.home / ".claude/projects/p/aaa.jsonl"
+        with log.open("a", encoding="utf-8") as f:
+            f.write('{"type":"api-request","sessionId":"aaa","params":{"x":"y"},"timestamp":"2026-12-11T04:30:00Z"}\n')
+            f.write('{"type":"api-request-blob","sessionId":"aaa"}\n')
+        decoded, real = [], scan.json.loads
+
+        def record(text, *args, **kwargs):
+            decoded.append(text)
+            return real(text, *args, **kwargs)
+
+        with mock.patch.object(scan.json, "loads", record):
+            s = next(s for s in scan.scan_claude(self.home, {}) if s["id"] == "aaa")
+        self.assertEqual([t for t in decoded if t.startswith('{"type":"api-request"')], [])
+        self.assertTrue(any(t.startswith('{"type":"api-request-blob"') for t in decoded))
+        self.assertEqual(s["end"], "2026-12-11T04:30:00+00:00")
 
     def test_all_three_tools(self):
         sessions, warnings = scan.scan_all(self.home)
