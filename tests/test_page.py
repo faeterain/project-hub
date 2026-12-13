@@ -199,7 +199,8 @@ for (const change of [{project:'Q'}, {tool:'Codex'}, {q:'abc'}]) {
   counts = {docs:4,links:3};
   Object.assign(state,change);
   ensureViews();
-  assert.deepEqual(counts,{docs:0,links:0});
+  // counts ignore the search box, so a new query keeps them
+  assert.deepEqual(counts, change.q ? {docs:4,links:3} : {docs:0,links:0});
   assert.deepEqual(views.docs.items,[]);
   assert.equal(views.docs.total,0);
   assert.equal(views.docs.old_total,0);

@@ -104,16 +104,18 @@ function ensureViews(){
       else views[k].dirty = true;
     });
   }
-  if (countsFilter !== filter) {
-    countsFilter = filter; countsKey = ""; counts = {docs:0, links:0};
+  // header and tab counts ignore the search box
+  var totals = listParams(false).toString();
+  if (countsFilter !== totals) {
+    countsFilter = totals; countsKey = ""; counts = {docs:0, links:0};
   }
   if (searchTimer) return;
-  var ck = key;
+  var ck = totals + "|" + dataVersion;
   if (ck !== countsKey && ck !== countsRequest) {
     countsRequest = ck;
-    var cp = listParams(true); cp.set("limit", "1");
+    var cp = listParams(false); cp.set("limit", "1");
     Promise.all([api("/api/docs?" + cp), api("/api/links?" + cp)]).then(function(r){
-      if (ck !== listParams(true).toString() + "|" + dataVersion) return;
+      if (ck !== listParams(false).toString() + "|" + dataVersion) return;
       if (r[0].version !== r[1].version) return;
       counts = {docs:r[0].total, links:r[1].total}; countsKey = ck; updateCounts();
     }).catch(function(){}).finally(function(){ if (countsRequest === ck) countsRequest = ""; });

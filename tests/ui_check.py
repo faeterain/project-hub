@@ -1212,9 +1212,11 @@ def check_paginated(browser, url, home, srv, out) -> None:
         page.get_by_role("heading", name="Tài liệu mới nhất", exact=True).wait_for()
         assert "/api/data" not in requests
         assert page.evaluate("DATA.every(s => !('files' in s) && !('urls' in s))")
+        header = page.locator("header .sub").inner_text()
         page.get_by_role("searchbox").fill("paginated-")
         idle()
         page.wait_for_function("views.overview && views.overview.total === 60 && views.overview.items.length === 20")
+        assert page.locator("header .sub").inner_text() == header, "header counts followed the search box"
         page.get_by_role("button", name="Xem tất cả 60 tài liệu", exact=True).click()
         idle()
         page.wait_for_function("views.docs && views.docs.total === 60 && views.docs.items.length === 50")
