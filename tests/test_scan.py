@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -166,6 +167,47 @@ class IncrementalScan(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(result, scan._parse_claude_main(self.path, self.home))
 
+    def test_incremental_reads_stream_with_snapshot_bounds(self):
+        self.row()
+        self.append((b'{"type":"user","message":{"content":"more"}}\n' * 400) + b'partial')
+        remaining = self.path.stat().st_size - self.state()["offset"]
+        real_open = Path.open
+        reads, lines = [], []
+
+        class Stream:
+            def __init__(self, file):
+                self.file = file
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self.file.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.file, name)
+
+            def read(self, size=-1):
+                reads.append(size)
+                return self.file.read(size)
+
+            def readline(self, size=-1):
+                lines.append(size)
+                return self.file.readline(size)
+
+        def tracked_open(path, *args, **kwargs):
+            file = real_open(path, *args, **kwargs)
+            return Stream(file) if path == self.path and args == ("rb",) else file
+
+        with mock.patch.object(Path, "open", tracked_open):
+            result = self.row()
+        self.assertTrue(all(0 <= size <= 4096 for size in reads), reads)
+        self.assertEqual(len(lines), 401)
+        self.assertEqual(lines[0], remaining)
+        self.assertTrue(all(0 < size <= remaining for size in lines))
+        self.assertEqual(self.state()["offset"], self.path.stat().st_size - len(b'partial'))
+        self.assertEqual(result, scan._parse_claude_main(self.path, self.home))
+
     def test_partial_last_line_waits(self):
         before = self.row()
         offset = self.path.stat().st_size
@@ -183,13 +225,30 @@ class IncrementalScan(unittest.TestCase):
         self.assert_full()
 
     def test_replaced_inode_is_reparsed(self):
+        self.path.write_bytes(b" " * 5000 + b"\n" + self.path.read_bytes() + b" " * 5000 + b"\n")
         self.row()
         old = self.path.stat()
         replacement = self.path.with_suffix(".tmp")
-        replacement.write_bytes(self.path.read_bytes().replace(b"150", b"250").replace(b"100", b"200"))
+        replacement.write_bytes(self.path.read_bytes().replace(b'"input_tokens": 100', b'"input_tokens": 200'))
         self.assertEqual(replacement.stat().st_size, old.st_size)
+        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
         os.replace(replacement, self.path)
         self.assertNotEqual(self.path.stat().st_ino, old.st_ino)
+        self.assert_full()
+
+    def test_saved_path_mismatch_is_reparsed(self):
+        self.path.write_bytes(b" " * 5000 + b"\n" + self.path.read_bytes() + b" " * 5000 + b"\n")
+        self.row()
+        old = self.path.stat()
+        saved = self.state()
+        other = self.path.with_name("other.jsonl")
+        other.write_bytes(self.path.read_bytes())
+        saved["path"] = str(other)
+        self.state_path.write_text(json.dumps(saved))
+        self.path.write_bytes(self.path.read_bytes().replace(b'"input_tokens": 100', b'"input_tokens": 200'))
+        os.utime(self.path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(self.path.stat().st_size, old.st_size)
+        self.assertEqual(self.path.stat().st_ino, old.st_ino)
         self.assert_full()
 
     def test_same_inode_rewrite_is_reparsed(self):
@@ -253,6 +312,89 @@ class IncrementalScan(unittest.TestCase):
         scan.scan_claude(self.home, self.cache)
         self.assertFalse(self.state_path.exists())
 
+    def test_empty_scan_keeps_existing_log_state(self):
+        self.row()
+        real_glob = Path.glob
+        projects = self.home / ".claude/projects"
+
+        def empty_projects(path, pattern):
+            return iter(()) if path == projects else real_glob(path, pattern)
+
+        with mock.patch.object(Path, "glob", empty_projects):
+            self.assertEqual(scan.scan_claude(self.home, {}), [])
+        self.assertTrue(self.state_path.exists())
+
+    def test_unreadable_projects_keeps_log_state(self):
+        self.row()
+        projects = self.home / ".claude/projects"
+        mode = projects.stat().st_mode
+        projects.chmod(0)
+        try:
+            self.assertEqual(scan.scan_claude(self.home, {}), [])
+            self.assertTrue(self.state_path.exists())
+        finally:
+            projects.chmod(mode)
+
+    def test_state_stat_permission_error_keeps_state(self):
+        self.row()
+        real_stat = Path.stat
+
+        def denied(path, *args, **kwargs):
+            if path == self.path:
+                raise PermissionError("unreadable log")
+            return real_stat(path, *args, **kwargs)
+
+        real_glob = Path.glob
+        projects = self.home / ".claude/projects"
+        with mock.patch.object(Path, "stat", denied), mock.patch.object(
+            Path, "glob", lambda path, pattern: iter(()) if path == projects else real_glob(path, pattern)
+        ):
+            self.assertEqual(scan.scan_claude(self.home, {}), [])
+        self.assertTrue(self.state_path.exists())
+
+    def test_projects_glob_permission_error_keeps_state(self):
+        self.row()
+        real_glob = Path.glob
+        projects = self.home / ".claude/projects"
+
+        def denied(path, pattern):
+            if path == projects:
+                raise PermissionError("unreadable projects")
+            return real_glob(path, pattern)
+
+        with mock.patch.object(Path, "glob", denied):
+            self.assertEqual(scan.scan_claude(self.home, {}), [])
+        self.assertTrue(self.state_path.exists())
+
+    def test_stale_temp_states_are_removed(self):
+        self.row()
+        stale = self.state_path.parent / ".logstate-old.tmp"
+        recent = self.state_path.parent / ".logstate-new.tmp"
+        unrelated = self.state_path.parent / "other.tmp"
+        for path in (stale, recent, unrelated):
+            path.touch()
+        old = time.time() - 3601
+        for path in (stale, unrelated):
+            os.utime(path, (old, old))
+        scan.scan_claude(self.home, {})
+        self.assertFalse(stale.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(unrelated.exists())
+
+    def test_vanished_log_does_not_hide_other_sessions(self):
+        for operation in ("stat", "open"):
+            with self.subTest(operation=operation):
+                real = getattr(Path, operation)
+
+                def vanished(path, *args, **kwargs):
+                    if path == self.path:
+                        raise FileNotFoundError(str(path))
+                    return real(path, *args, **kwargs)
+
+                with mock.patch.object(Path, operation, vanished):
+                    sessions = scan.scan_claude(self.home, {})
+                self.assertEqual({s["id"] for s in sessions}, {"bbb", "ccc"})
+
     def test_saved_state_version_and_fingerprints(self):
         self.row()
         saved = self.state()
@@ -265,17 +407,25 @@ class IncrementalScan(unittest.TestCase):
         self.assertEqual(saved["tail"], hashlib.sha1(data[-4096:]).hexdigest())
         saved["v"] += 1
         self.state_path.write_text(json.dumps(saved))
-        with mock.patch.object(ClaudeLog, "from_state", side_effect=AssertionError("old version restored")):
+        with mock.patch.object(ClaudeLog, "from_state", wraps=ClaudeLog.from_state) as restore:
             self.assertEqual(scan.parse_claude_incremental(self.path, self.home), scan._parse_claude_main(self.path, self.home))
+        restore.assert_not_called()
 
     def test_same_size_middle_rewrite_uses_mtime(self):
         self.append(b" " * 9000 + b"\n")
         self.row()
+        self.append(b"\n")
+        with mock.patch.object(ClaudeLog, "from_state", wraps=ClaudeLog.from_state) as restore:
+            self.row()
+        restore.assert_called_once()
+        old = self.path.stat()
         with self.path.open("r+b") as f:
             f.seek(4500)
             f.write(b"x")
-        with mock.patch.object(ClaudeLog, "from_state", side_effect=AssertionError("rewrite restored")):
+        os.utime(self.path, ns=(old.st_atime_ns, old.st_mtime_ns + 1_000_000_000))
+        with mock.patch.object(ClaudeLog, "from_state", wraps=ClaudeLog.from_state) as restore:
             self.assert_full()
+        restore.assert_not_called()
 
     def test_duplicate_stems_have_separate_states(self):
         other = self.path.parent.parent / "q" / self.path.name

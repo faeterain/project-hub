@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 
 import store
 
@@ -97,11 +98,12 @@ def parse_claude_incremental(path: Path, home: Path) -> dict | None:
             pass
 
         f.seek(offset)
-        data = f.read(st.st_size - offset)
-        consumed = data.rfind(b"\n") + 1
-        for line in data[:consumed].split(b"\n")[:-1]:
+        while offset < st.st_size:
+            line = f.readline(st.st_size - offset)
+            if not line.endswith(b"\n"):
+                break
             log.feed(line.decode("utf-8", errors="ignore"))
-        offset += consumed
+            offset += len(line)
         head, tail = _fingerprints(f, offset)
         saved = {
             "v": LOG_STATE_VERSION, "path": str(path), "inode": st.st_ino,
@@ -127,26 +129,46 @@ def parse_claude_incremental(path: Path, home: Path) -> dict | None:
 def scan_claude(home: Path, cache: dict) -> list[dict]:
     """Scan Claude Code session logs under home."""
     projects_dir = home / ".claude" / "projects"
-    paths = sorted(projects_dir.glob("*/*.jsonl"))
+    try:
+        paths = sorted(projects_dir.glob("*/*.jsonl"))
+    except OSError:
+        paths = []
+    state_dir = store.data_dir(home) / "logstate"
     active = {_log_state_path(path, home) for path in paths}
-    for state_path in (store.data_dir(home) / "logstate").glob("*.json"):
-        if state_path not in active:
+    for state_path in state_dir.glob("*.json"):
+        if state_path in active:
+            continue
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            saved_path = Path(saved["path"])
             try:
+                saved_path.stat()
+            except FileNotFoundError:
                 state_path.unlink()
-            except OSError:
-                pass
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    cutoff = time.time() - 3600
+    for tmp in state_dir.glob(".logstate-*.tmp"):
+        try:
+            if tmp.stat().st_mtime < cutoff:
+                tmp.unlink()
+        except OSError:
+            pass
 
     sessions: list[dict] = []
     for path in paths:
-        st = path.stat()
-        key = str(path)
-        memo = [st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino]
-        cached = cache.get(key)
-        if isinstance(cached, list) and len(cached) == 5 and cached[:4] == memo:
-            sess = cached[4]
-        else:
-            sess = parse_claude_incremental(path, home)
-            cache[key] = memo + [sess]
+        try:
+            st = path.stat()
+            key = str(path)
+            memo = [st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino]
+            cached = cache.get(key)
+            if isinstance(cached, list) and len(cached) == 5 and cached[:4] == memo:
+                sess = cached[4]
+            else:
+                sess = parse_claude_incremental(path, home)
+                cache[key] = memo + [sess]
+        except FileNotFoundError:
+            continue
         if sess is not None:
             sessions.append(sess)
 
