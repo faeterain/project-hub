@@ -1096,7 +1096,10 @@ function openRegroup(e){
   var opts = el("div", {},
     opt("brief", "Đọc tóm tắt từng phiên (nên dùng)", briefNote, true),
     opt("full", "Đọc toàn bộ nội dung", fullNote, false));
+  var retry = el("button", {type:"button", text:"Thử lại", on:update});
   async function update(){
+    retry.hidden = true;
+    briefNote.textContent = fullNote.textContent = "";
     errBox.textContent = "";
     var seq = ++reqSeq;
     if (from.value && to.value && from.value > to.value) {
@@ -1125,14 +1128,16 @@ function openRegroup(e){
       copyBtn.disabled = false;
     } catch (err) {
       if (!dlg.open || seq !== reqSeq) return;
+      count.textContent = "";
+      retry.hidden = false;
       errBox.textContent = "Không tính được phạm vi gom nhóm: " + (err && err.message ? err.message : "Lỗi kết nối");
     }
   }
   from.onchange = to.onchange = update;
   dlg.append(el("h2", {text:"Gom nhóm lại bằng agent"}),
-    el("p", {class:"sub", style:"margin:6px 0 0", text:"Áp dụng cho mọi project (loại phiên đã gán và sub-agent). Ngày được tính theo UTC."}),
+    el("p", {class:"sub", style:"margin:6px 0 0", text:"Áp dụng cho mọi project (loại phiên đã gán và sub-agent). Ngày kết thúc phiên tính theo UTC. 00:00 UTC là 07:00 giờ Việt Nam."}),
     el("div", {class:"range", style:"margin-top:14px"}, el("span", {text:"Từ (UTC)"}), from, el("span", {text:"đến (UTC)"}), to, el("span", {text:"(để trống là tất cả)"})),
-    count, errBox, opts,
+    count, errBox, retry, opts,
     el("div", {class:"row-actions", style:"margin-top:14px"}, copyBtn, el("button", {type:"button", text:"Đóng", on:function(){ dlg.close(); }})));
   dlg.onclose = function(){ onDialogClose(dlg); dlg.remove(); restoreFocus(focus); maybeFlush(); };
   document.body.append(dlg); dlg.showModal(); mountToast();
@@ -1217,7 +1222,9 @@ async function openApply(){
   dlg.onclose = function(){ onDialogClose(dlg); dlg.remove(); maybeFlush(); }; document.body.append(dlg); dlg.showModal(); mountToast();
   try {
     var preview = await api("/api/apply-preview"); content.textContent = "";
-    content.append(el("p", {text:"Đổi tên: " + preview.renames.length + " · Chuyển nhóm: " + preview.moves.length}),
+    content.append(el("p", {text:"Tên ghi vào Claude Code: " + preview.claude_count}),
+      el("p", {text:(preview.ide_running ? "Chuyển nhóm chờ IDE đóng: " : "Chuyển nhóm trong IDE: ") + preview.ide_count}),
+      el("p", {class:"sub", text:"Tên chỉ lưu tại Hub: " + preview.local_count}),
       el("p", {text:preview.ide_running ? "Hãy thoát Antigravity IDE để ghi nhóm; tên phiên vẫn có thể ghi ngay." : "Nhóm sẽ được sao lưu trước khi ghi."}));
     preview.renames.forEach(function(x){ content.append(el("p", {class:"sub", text:"Đổi tên thành “" + x.title + "”"})); });
     preview.moves.forEach(function(x){ content.append(el("p", {class:"sub", text:"Chuyển “" + titleOf(x.id) + "” sang " + x.project})); });
@@ -1541,7 +1548,7 @@ document.addEventListener("keydown", function(e){
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     var search = main.querySelector("input[type=search]");
     if (search) { e.preventDefault(); search.focus(); search.select(); }
-  } else if (e.key === "Escape" && state.q) {
+  } else if (e.key === "Escape" && !e.isComposing && state.q) {
     e.preventDefault();
     state.q = ""; viewSeq++; viewKey = "";
     clearTimeout(searchTimer); searchTimer = null;

@@ -165,10 +165,19 @@ def _cmd_current(home: Path) -> int:
     return 0
 
 
+def _local_ids(home: Path) -> set[str]:
+    sessions, _ = scan.scan_all(home, cache_path=store.data_dir(home) / "cache.json")
+    return {s["id"] for s in sessions if s["tool"] in ("Codex", "agy")}
+
+
 def _cmd_assign(home: Path, sid: str, project: str) -> int:
+    local = _local_ids(home)
     def _set(st: dict) -> None:
         st["choices"][sid] = project
-        st["moves"][sid] = project
+        if sid in local:
+            st["moves"].pop(sid, None)
+        else:
+            st["moves"][sid] = project
     store.update(home, _set)
     return 0
 
@@ -201,6 +210,7 @@ def _cmd_digest(home: Path, from_date: str | None, to_date: str | None, full: bo
 
 def _cmd_regroup(home: Path, json_file: Path) -> int:
     mapping = json.loads(json_file.read_text(encoding="utf-8"))
+    local = _local_ids(home)
     counts = {"changed": 0, "kept": 0}
 
     def _apply(st: dict) -> None:
@@ -209,7 +219,10 @@ def _cmd_regroup(home: Path, json_file: Path) -> int:
                 counts["kept"] += 1
             else:
                 st["choices"][sid] = proj
-                st["moves"][sid] = proj
+                if sid in local:
+                    st["moves"].pop(sid, None)
+                else:
+                    st["moves"][sid] = proj
                 counts["changed"] += 1
 
     store.update(home, _apply)

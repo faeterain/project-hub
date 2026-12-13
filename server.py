@@ -1,3 +1,4 @@
+from datetime import date
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -322,13 +323,22 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/regroup-preview":
                 qs = parse_qs(urlsplit(self.path).query)
+                start, end = _qs_first(qs, "from"), _qs_first(qs, "to")
+                try:
+                    for bound in (start, end):
+                        if bound and date.fromisoformat(bound).isoformat() != bound:
+                            raise ValueError
+                    if end and start > end:
+                        raise ValueError
+                except ValueError:
+                    self._send_json(400, {"error": "Khoảng ngày UTC không hợp lệ"})
+                    return
                 _, data = self.server.sync.current()
                 st = store.load(self.server.home)
                 res = regrouping.preview(
                     data.get("sessions", []),
                     st["choices"],
-                    _qs_first(qs, "from"),
-                    _qs_first(qs, "to"),
+                    start, end,
                 )
                 self._send_json(200, res)
                 return

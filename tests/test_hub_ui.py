@@ -411,6 +411,11 @@ class HubUI(unittest.TestCase):
             get_preview(token="wrong")
         self.assertEqual(ctx.exception.code, 403)
 
+        for bounds in [("2026-02-30", ""), ("2026-12-11", "2026-12-10")]:
+            with self.assertRaises(urllib.error.HTTPError) as invalid:
+                get_preview(*bounds)
+            self.assertEqual(invalid.exception.code, 400)
+
         # Preview must not read prompts from logs
         orig_prompts = hub._claude_prompts
         hub._claude_prompts = lambda *_a, **_kw: self.fail("_claude_prompts called during preview")
@@ -490,6 +495,34 @@ class HubUI(unittest.TestCase):
         expect(dlg.get_by_role("alert")).to_be_visible()
         self.assertEqual(self.js_dialogs, [])
         self.assertEqual(self.page_errors, [])
+
+    def test_review(self):
+        page = self.page
+        page.route("**/api/apply-preview", lambda r: r.fulfill(json={
+            "renames": [], "moves": [], "claude_count": 2, "ide_count": 1,
+            "local_count": 3, "ide_running": True}))
+        page.evaluate("openApply()")
+        dlg = page.locator("dialog[open]")
+        for label in ("Tên ghi vào Claude Code: 2", "Chuyển nhóm chờ IDE đóng: 1", "Tên chỉ lưu tại Hub: 3"):
+            expect(dlg).to_contain_text(label, timeout=1500)
+        page.keyboard.press("Escape")
+        page.route("**/api/regroup-preview*", lambda r: r.abort(), times=1)
+        page.evaluate("openRegroup()")
+        retry = dlg.get_by_role("button", name="Thử lại")
+        expect(retry).to_be_visible()
+        expect(dlg).not_to_contain_text("Đang tính")
+        retry.click()
+        expect(dlg.get_by_role("button", name="Chép lệnh")).to_be_enabled()
+        expect(retry).to_be_hidden()
+        page.keyboard.press("Escape")
+        hub._cmd_assign(self.home, "codex-main", "A")
+        mapping = self.home / "mapping.json"
+        mapping.write_text(json.dumps({"agy-1": "B", "aaa": "C"}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            hub._cmd_regroup(self.home, mapping)
+        st = store.load(self.home)
+        self.assertEqual(st["moves"], {"aaa": "C"})
+        self.assertEqual(st["choices"]["agy-1"], "B")
 
     def test_navigation(self):
         # Add 55 extra files (exceeding 31 and 50 page boundary) with mixed extensions and a long filename
@@ -640,7 +673,7 @@ class HubUI(unittest.TestCase):
         expect(viewer).to_have_count(0)
 
         # Desktop screenshot
-        screens = Path(__file__).resolve().parents[1] / ".superpowers/sdd/2026-12-13-hub-ui/screens"
+        screens = self.home / "screens"
         screens.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(screens / "motion_desktop.png"))
 
