@@ -66,6 +66,13 @@ class RulesTests(unittest.TestCase):
             "https://x.com/cb#jwt=***&view=ok",
         )
 
+    def test_folder_project_is_cached(self):
+        rules.folder_project.cache_clear()
+        p = str(self.home / "Work/CCodex/a.md")
+        self.assertEqual(rules.folder_project(p, self.home), "C-CodeX")
+        self.assertEqual(rules.folder_project(p, self.home), "C-CodeX")
+        self.assertGreaterEqual(rules.folder_project.cache_info().hits, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

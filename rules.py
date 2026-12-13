@@ -1,5 +1,6 @@
 from collections import Counter
 from datetime import datetime, timezone
+import functools
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,8 @@ _DRAFT_DIRS = ("/.agents/", "/.claude/", "/memory/", "/tmp/", "/private/tmp/", "
 _SECRET_KEY_RE = re.compile(r"token|sig|key|secret|password|auth|jwt|credential", re.I)
 
 
+# Tests patching PROJECT_RULES must call folder_project.cache_clear()
+@functools.lru_cache(maxsize=65536)
 def folder_project(path: str, home: Path) -> str | None:
     """Return the project name matching a path under home, or None."""
     if not path:
