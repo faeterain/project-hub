@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -59,10 +60,42 @@ def _mask_urls_in_text(text: str) -> str:
     return _SECRET_RE.sub("***", _URL_RE.sub(lambda m: rules.mask_url(m.group(0)), text))
 
 
+def _load_path_map(home: Path) -> list[tuple[str, str]]:
+    """Read old-to-new path prefixes from path_map.json, longest old prefix first."""
+    p = store.data_dir(home) / "path_map.json"
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    pairs = [(m["from"].rstrip("/"), m["to"].rstrip("/")) for m in raw if isinstance(m, dict) and m.get("from") and m.get("to")]
+    return sorted(pairs, key=lambda x: -len(x[0]))
+
+
+def _remap_path(path: str, pairs: list[tuple[str, str]]) -> str:
+    """Follow a moved folder: only when the logged path is gone and the moved one exists."""
+    if os.path.exists(path):
+        return path
+    for old, new in pairs:
+        if path == old or path.startswith(old + "/"):
+            cand = new + path[len(old):]
+            if os.path.exists(cand):
+                return cand
+    return path
+
+
 def build_data(home: Path) -> dict:
     """Scan logs, apply rules and user overrides, and return the Data contract dict."""
     raw_sessions, warnings = scan.scan_all(home, cache_path=store.data_dir(home) / "cache.json")
     st = store.load(home)
+    pairs = _load_path_map(home)
+    if pairs:
+        for s in raw_sessions:
+            latest: dict[str, str] = {}
+            for f in s["files"]:
+                p = _remap_path(f["path"], pairs)
+                if f["at"] >= latest.get(p, ""):
+                    latest[p] = f["at"]
+            s["files"] = [{"path": p, "at": a} for p, a in latest.items()]
     try:
         tree = tree_groups(home)
     except Exception as e:

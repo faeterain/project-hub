@@ -14,6 +14,41 @@ import store
 from tests.fake_home import make_home, write_jsonl
 
 
+class OpenerTests(unittest.TestCase):
+    def test_md_quicklook_csv_app_then_falls_back(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("server.subprocess.run") as run, mock.patch("server.subprocess.Popen") as popen:
+            server._make_opener(Path(d))("/x/a.md")
+            self.assertEqual(popen.call_args[0][0], ["qlmanage", "-p", "/x/a.md"])
+            run.assert_not_called()
+            run.return_value.returncode = 0
+            server._make_opener(Path(d))("/x/a.csv")
+            self.assertEqual(run.call_args[0][0], ["open", "-a", "Antigravity IDE", "/x/a.csv"])
+            run.reset_mock()
+            run.return_value.returncode = 1
+            server._make_opener(Path(d))("/x/a.csv")
+            self.assertEqual(run.call_args[0][0], ["open", "/x/a.csv"])
+            run.reset_mock()
+            server._make_opener(Path(d))("/x/a.pdf")
+            self.assertEqual(run.call_args[0][0], ["open", "/x/a.pdf"])
+
+
+class MarkdownImageTests(unittest.TestCase):
+    def test_local_images_copied_and_rewritten(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "sub").mkdir()
+            (d / "sub/a b.png").write_bytes(b"PNG")
+            md = d / "x.md"
+            md.write_text("![ok](sub/a%20b.png)\n![miss](nope.png)\n![web](https://h/i.png)\n", encoding="utf-8")
+            stage = d / "stage"
+            stage.mkdir()
+            out = preview._stage_markdown_images(md.read_text(encoding="utf-8"), md, stage)
+            self.assertIn("![ok](img/0.png)", out)
+            self.assertIn("![miss](nope.png)", out)
+            self.assertIn("![web](https://h/i.png)", out)
+            self.assertEqual((stage / "img/0.png").read_bytes(), b"PNG")
+
+
 class PreviewTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

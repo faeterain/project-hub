@@ -119,6 +119,18 @@ function pinButton(f){
   };
   return b;
 }
+var COPY_ICON = "M9 9h10v10H9zM5 15V5h10", CHECK_ICON = "M5 12l5 5 9-10";
+function urlButton(f){
+  var url = f.path, b = el("button", {class:"pin", title:"Chép đường dẫn", "aria-label":"Chép đường dẫn của " + base(f.path)}, icon(COPY_ICON));
+  b.onclick = function(e){
+    e.stopPropagation();
+    navigator.clipboard.writeText(url).then(function(){
+      b.replaceChildren(icon(CHECK_ICON)); b.style.color = "#7be39d";
+      setTimeout(function(){ b.replaceChildren(icon(COPY_ICON)); b.style.color = ""; }, 1200);
+    }, function(){ prompt("Chép đường dẫn này:", url); });
+  };
+  return b;
+}
 function pinnedCard(){
   var paths = pins.filter(function(p){ return p.project === state.project; }).map(function(p){ return p.path; });
   var mine = collect(DATA, "files", "path", state.project, true).filter(function(f){ return paths.includes(f.path); });
@@ -133,7 +145,7 @@ function docList(s){
   (state.allDocs ? docs : docs.slice(0, 5)).forEach(function(f){
     box.append(el("div", {class:"doc" + (f.old ? " old" : "")}, icon(FILE_ICON),
       el("button", {class:"doc-name clip", title:f.short, text:base(f.path), on:function(e){ e.stopPropagation(); openViewer(f); }}),
-      el("span", {class:"where clip", text:f.old ? f.old : dir(f.short).split("/").slice(-2).join("/")}), pinButton(f)));
+      el("span", {class:"where clip", text:f.old ? f.old : dir(f.short).split("/").slice(-2).join("/")}), urlButton(f), pinButton(f)));
   });
   if (docs.length > 5) box.append(el("button", {class:"doc-more", text:state.allDocs ? "Thu gọn" : "Xem thêm " + (docs.length - 5) + " tài liệu", on:function(e){ e.stopPropagation(); state.allDocs = !state.allDocs; render(); }}));
   return box;
@@ -181,7 +193,7 @@ function openViewer(f){
   load(false);
 }
 function fileItem(f, canMark){
-  var act = el("span", {class:"act"}, pinButton(f));
+  var act = el("span", {class:"act"}, urlButton(f), pinButton(f));
   if (canMark === true) act.append(el("button", {text:f.old ? "Đánh dấu mới nhất" : "Đánh dấu cũ", on:function(){ change("/api/doc-state", {path:f.path, state:f.old ? "current" : "old"}); }}));
   return el("div", {class:"item" + (f.old ? " old" : "")},
     el("button", {class:"name doc-name clip", text:base(f.path), title:"Xem " + f.short, on:function(){ openViewer(f); }}),

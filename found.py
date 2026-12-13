@@ -4,7 +4,7 @@ import re
 import stat
 from urllib.parse import unquote
 
-FOUND_EXTS = (".docx", ".xlsx", ".pptx", ".pdf", ".html")  # types agents usually produce with scripts
+FOUND_EXTS = (".docx", ".xlsx", ".pptx", ".pdf", ".html", ".md", ".drawio", ".png", ".csv")  # types agents write via Bash; is_session_file filters by mtime
 MAX_TEXT_LEN = 100_000
 
 _MD_HTTP_RE = re.compile(r"\]\(https?://[^)\r\n]{0,2000}\)", re.I)
@@ -37,7 +37,7 @@ def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
 
 
 def extract_candidates(text: str) -> list[str]:
-    """Extract candidate .docx/.xlsx/.pptx/.pdf/.html paths from Bash commands or assistant text."""
+    """Extract candidate document paths (FOUND_EXTS) from Bash commands or assistant text."""
     if not isinstance(text, str) or not text:
         return []
     work = text[:MAX_TEXT_LEN]
@@ -143,3 +143,17 @@ def collect_candidates(text: str, cwd: str, home: Path | None, at: str, out: dic
         norm = resolve_candidate(raw, cwd, home)
         if norm is not None:
             out[norm] = at
+
+
+_CD_RE = re.compile(r"""^\s*cd\s+("[^"\r\n]+"|'[^'\r\n]+'|[^\s;&|]+)\s*(?:;|&&)""")
+
+
+def command_cwd(cmd: str, cwd: str, home: Path | None = None) -> str:
+    """Directory a Bash command runs in: its leading `cd <dir> ;|&&`, else the session cwd."""
+    m = _CD_RE.match(cmd or "")
+    if not m:
+        return cwd
+    d = m.group(1).strip("\"'")
+    if d == "~" or d.startswith("~/"):
+        d = (str(home).rstrip("/") + d[1:]) if home is not None else os.path.expanduser(d)
+    return os.path.normpath(d if os.path.isabs(d) else os.path.join(cwd or "", d)) if (os.path.isabs(d) or cwd) else cwd

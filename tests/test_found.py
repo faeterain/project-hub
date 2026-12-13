@@ -127,8 +127,14 @@ class FoundTests(unittest.TestCase):
         text = 'node render.js flow.json "out/flow diagram.html" > /dev/null; see https://site.test/docs/page.html'
         self.assertEqual(found.extract_candidates(text), ["out/flow diagram.html"])
 
+    def test_bash_written_md_and_cd_prefix(self):
+        self.assertEqual(found.extract_candidates("cat > out/a.md <<'EOF'"), ["out/a.md"])
+        self.assertEqual(found.command_cwd("cd /x/y; python3 f.py", "/z"), "/x/y")
+        self.assertEqual(found.command_cwd("cd sub && ls", "/z"), "/z/sub")
+        self.assertEqual(found.command_cwd("ls a.md", "/z"), "/z")
+
     def test_cache_version_bumped(self):
-        self.assertEqual(scan.CACHE_VERSION, 5)
+        self.assertEqual(scan.CACHE_VERSION, 6)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "c
 URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
 URL_SKIP_RE = re.compile(r"localhost|127\.0\.0\.1|example\.|schemas?\.|definite\.app|claude\.com/claude-code|\$|\{|<")
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
-CACHE_VERSION = 5  # bump when parsing changes, so cached sessions are parsed again
+CACHE_VERSION = 6  # bump when parsing changes, so cached sessions are parsed again
 
 
 def _iso_utc(ts: str) -> datetime | None:
@@ -125,7 +125,7 @@ def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
                     elif bname == "Bash":
                         cmd = binp.get("command", "")
                         if isinstance(cmd, str):
-                            found.collect_candidates(cmd, rec_cwd, home, last_ts, candidates)
+                            found.collect_candidates(cmd, found.command_cwd(cmd, rec_cwd, home), home, last_ts, candidates)
 
     if not prompts or not times or not tokens:
         return None

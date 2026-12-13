@@ -25,6 +25,19 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn("cwd", s)
         self.assertNotIn("head", s)
 
+    def test_moved_folder_is_followed(self):
+        (self.home / "Work/CCodex/01_docs").mkdir()
+        (self.home / "Work/CCodex/plan.md").rename(self.home / "Work/CCodex/01_docs/plan.md")
+        d = build.build_data(self.home)
+        s = next(s for s in d["sessions"] if s["id"] == "aaa")
+        self.assertEqual(next(f for f in s["files"] if f["path"].endswith("plan.md"))["old"], "đã xoá")
+        pm = store.data_dir(self.home) / "path_map.json"
+        pm.parent.mkdir(parents=True, exist_ok=True)
+        pm.write_text('[{"from": "%s/Work/CCodex/plan.md", "to": "%s/Work/CCodex/01_docs/plan.md"}]' % (self.home, self.home))
+        s = next(s for s in build.build_data(self.home)["sessions"] if s["id"] == "aaa")
+        f = next(f for f in s["files"] if f["path"].endswith("plan.md"))
+        self.assertEqual((f["path"], f["old"]), (str(self.home / "Work/CCodex/01_docs/plan.md"), ""))
+
     def test_choices_and_rename_win(self):
         store.update(
             self.home,

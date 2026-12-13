@@ -36,12 +36,13 @@ CONTENT_TYPES = {
     ".js": "application/javascript; charset=utf-8",
     ".png": "image/png",
     ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
     ".gif": "image/gif",
     ".svg": "image/svg+xml",
     ".pdf": "application/pdf",
 }
 
-NO_CSP_EXTS = {".pdf", ".png", ".jpg", ".gif"}
+NO_CSP_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".gif"}
 _ROOT = Path(__file__).resolve().parent
 _VENDOR_MD = _ROOT / "vendor" / "markdown-it.min.js"
 _SLIDES_PAGE = _ROOT / "slides.html"
@@ -114,8 +115,41 @@ def default_to_png(pdf: str, png: str) -> None:
     )
 
 
-def _render_markdown_html(src_path: Path) -> str:
+_MD_IMG_RE = re.compile(r"(!\[[^\]\n]*\]\()(<[^>\n]+>|[^)\s\n]+)((?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\))")
+_IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".svg")
+MAX_IMG_BYTES = 10 * 1024 * 1024
+
+
+def _stage_markdown_images(text: str, src_path: Path, stage_dir: Path) -> str:
+    """Copy local images the markdown points to next to the preview and rewrite the links to them."""
+    copied: dict[str, str] = {}
+
+    def repl(m: re.Match) -> str:
+        target = m.group(2).strip("<>")
+        low = target.lower()
+        if "://" in low or low.startswith(("data:", "/", "#")) or not low.endswith(_IMG_EXTS):
+            return m.group(0)
+        if target not in copied:
+            img = (src_path.parent / unquote(target)).resolve()
+            try:
+                ok = img.is_file() and img.stat().st_size <= MAX_IMG_BYTES
+            except OSError:
+                ok = False
+            if not ok:
+                return m.group(0)
+            name = f"img/{len(copied)}{img.suffix.lower()}"
+            (stage_dir / "img").mkdir(exist_ok=True)
+            shutil.copyfile(img, stage_dir / name)
+            copied[target] = name
+        return f"{m.group(1)}{copied[target]}{m.group(3)}"
+
+    return _MD_IMG_RE.sub(repl, text)
+
+
+def _render_markdown_html(src_path: Path, stage_dir: Path | None = None) -> str:
     text = src_path.read_text(encoding="utf-8", errors="replace")
+    if stage_dir is not None:
+        text = _stage_markdown_images(text, src_path, stage_dir)
     escaped_json = (
         json.dumps(text, ensure_ascii=False)
         .replace("<", "\\u003c")
@@ -281,7 +315,7 @@ def build_preview(home: Path, fp: str, quicklook=None, to_png=None, fallback=Fal
                 shutil.copyfile(_SLIDES_LIB, stage_dir / "pptx-renderer.js")
                 shutil.copyfile(_SLIDES_PAGE, stage_dir / name)
             elif kind == "markdown":
-                (stage_dir / name).write_text(_render_markdown_html(src_path), encoding="utf-8")
+                (stage_dir / name).write_text(_render_markdown_html(src_path, stage_dir), encoding="utf-8")
             elif kind == "text":
                 (stage_dir / name).write_text(_render_text_html(src_path), encoding="utf-8")
             else:

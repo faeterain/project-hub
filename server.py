@@ -309,11 +309,34 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
 
+# Types whose macOS default app is missing or ignores files outside its own library (FSNotes for .md)
+# "quicklook" is a special value (qlmanage -p)
+OPEN_WITH = {".md": "quicklook", ".csv": "Antigravity IDE", ".drawio": "Antigravity IDE"}
+
+
+def _make_opener(home: Path):
+    """open(1) with a per-extension app; ~/.claude/project-hub/open_with.json ({".md": "App"}) overrides it."""
+    def opener(fp: str) -> None:
+        apps = dict(OPEN_WITH)
+        try:
+            apps.update(json.loads((store.data_dir(home) / "open_with.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+        app = apps.get(Path(fp).suffix.lower())
+        if app == "quicklook":  # same as the shell `ql`: qlmanage -p, detached
+            subprocess.Popen(["qlmanage", "-p", fp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return
+        if app and subprocess.run(["open", "-a", app, fp], capture_output=True).returncode == 0:
+            return
+        subprocess.run(["open", fp], check=True)
+    return opener
+
+
 def make_server(home: Path, port: int, token: str, opener=None, quicklook=None, to_png=None) -> ThreadingHTTPServer:
     """Create the localhost-only ThreadingHTTPServer for project-hub."""
     preview.clear_cache(home)
     if opener is None:
-        opener = lambda p: subprocess.run(["open", p], check=True)
+        opener = _make_opener(home)
     return _HubServer(
         ("127.0.0.1", port),
         _Handler,
