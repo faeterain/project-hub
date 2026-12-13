@@ -101,6 +101,14 @@
 - The api-request fast skip lives inside `ClaudeLog.feed`, `_TS_RE` is defined in `claude_log.py` and re-imported by `scan.py`. `scan.py` only passes complete lines.
 - Window: once any timestamp has been evicted, a new timestamp older than `window[0]` only updates `min_t` and `max_t` and is not inserted (inserting it counts the same gap twice). Test `test_very_late_timestamp_is_not_double_counted`: 2049 timestamps 120 s apart, then one 60 s after the first, minutes equals the sorted-gap formula (4096).
 
+### Task 2b: Keep token usage per model
+
+Added 13/12: the owner will borrow budget, model share and token views, so the field is stored from the first state version.
+
+- Modify `claude_log.py`, `scan.py`, `tests/test_claude_log.py`. `ClaudeLog.result()` adds `"usage": {model: {"input": int, "output": int, "cache_read": int, "cache_write": int}}`, built from each assistant `message.usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`), counted once per message id with the same dedup rule as `tokens`, keyed by `message.model` (`""` when missing). `usage` is part of the saved state. Existing keys keep their values. Bump `scan.CACHE_VERSION` to 7.
+- Tests: two models in one log give two entries, a repeated message id counts once, resume through `to_state`/`from_state` keeps the sums, and `sum(all four fields)` equals `tokens` if `tokens` is the sum of those four keys (read `TOKEN_KEYS` first).
+- Out of scope: sub-agent logs (`*/*/subagents/*.jsonl`), prices, budgets, any UI.
+
 ### Task 3: Incremental `scan_claude` with per-log state files
 
 **Files:**
