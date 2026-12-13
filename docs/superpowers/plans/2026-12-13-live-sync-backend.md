@@ -234,6 +234,10 @@
 
 **Amendments after review (13/12, these override the text above):**
 - `/api/session/<id>` merges `files` and `urls` of all sessions that share the id.
+- `/api/session/<id>` also returns `"summaries": [session_summary(s), ...]` for that id, so the page can refresh a changed session without reloading the list.
+- Items from `list_files` and `list_urls` also carry `session_id`.
+- `list_files` takes `old: str = ""` (`"0"` only current, `"1"` only old, empty both), applied after dedupe, and returns `old_total`. `/api/docs` passes `old=`.
+- `session_summary` also returns `n_drafts`.
 
 ## Known limits (not tasks)
 
