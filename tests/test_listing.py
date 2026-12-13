@@ -139,6 +139,19 @@ def _sample_data() -> dict:
 
 
 class ListingTests(unittest.TestCase):
+    def test_malformed_pins_and_project_count(self):
+        data = _sample_data()
+        first = listing.list_files(data, "C-CodeX", limit=1)
+        path = first["items"][0]["path"]
+        data["pins"] = [None, "bad", {}, {"path": path}, {"project": "P"},
+                        {"project": "P", "path": []}, {"project": "P", "path": path}]
+        self.assertEqual([f["path"] for f in listing.pinned_files(data)], [path])
+        self.assertEqual(listing.list_files(data, "C-CodeX", limit=1), first)
+        data["pins"].append({"project": "C-CodeX", "path": path})
+        page = listing.list_files(data, "C-CodeX", limit=1)
+        self.assertEqual(page["total"], first["total"] - 1)
+        self.assertNotEqual(page["items"][0]["path"], path)
+
     def test_pinned_files_skips_unlisted(self):
         data = _sample_data()
         data["pins"] = [{"project": "P", "path": "/missing.md"}]

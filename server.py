@@ -417,7 +417,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/rename":
             sid, title = body.get("id"), body.get("title")
             if not isinstance(sid, str) or not sid or not isinstance(title, str):
-                self._send_json(400, {"error": "Expected id (str) and title (str)"})
+                self._send_json(400, {"error": "Mã phiên và tiêu đề phải là chuỗi, mã phiên không được để trống"})
                 return
             store.update(home, lambda st: st["renames"].__setitem__(sid, title))
             self.server.sync.invalidate()
@@ -427,7 +427,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/move":
             sid, proj = body.get("id"), body.get("project")
             if not isinstance(sid, str) or not sid or not isinstance(proj, str) or not proj:
-                self._send_json(400, {"error": "Expected id (str) and project (str)"})
+                self._send_json(400, {"error": "Mã phiên và tên dự án phải là chuỗi không rỗng"})
                 return
             def _move(st: dict) -> None:
                 st["choices"][sid] = proj

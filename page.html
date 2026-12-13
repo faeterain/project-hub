@@ -82,51 +82,72 @@ function displayViews(bodyOnly){
   if (viewBlocked()) { pendingView = true; return; }
   pendingView = null;
   var search = main.querySelector("input[type=search]");
-  if (bodyOnly && search && document.activeElement === search && !document.querySelector("dialog[open]") && !main.querySelector("tr.d") && !hasMainSelection() && !pointerDown && !dragging && !main.querySelector("table:hover, .item:hover")) {
+  if (search && document.activeElement === search) {
     var box = main.querySelector("#results");
     if (box) { var sx = window.scrollX, sy = window.scrollY; renderBody(box); window.scrollTo(sx, sy); }
     return;
   }
   render(true);
 }
+function updateCounts(){
+  main.querySelector("header .sub").textContent = sessions(state.project).length + " phiên · " + counts.docs + " tài liệu · " + counts.links + " link";
+  main.querySelector('[data-tab="docs"]').textContent = "Tài liệu (" + counts.docs + ")";
+  main.querySelector('[data-tab="links"]').textContent = "Link (" + counts.links + ")";
+}
+var countsFilter = "";
 function ensureViews(){
-  if (searchTimer) return;
-  var key = listParams(true).toString() + "|" + dataVersion;
-  var ck = listParams(false).toString() + "|" + dataVersion;
-  if (ck !== countsKey && ck !== countsRequest) {
-    countsRequest = ck;
-    var cp = listParams(false); cp.set("limit", "1");
-    Promise.all([api("/api/docs?" + cp), api("/api/links?" + cp)]).then(function(r){
-      if (ck !== listParams(false).toString() + "|" + dataVersion) return;
-      if (r[0].version !== r[1].version) return;
-      counts = {docs:r[0].total, links:r[1].total}; countsKey = ck; displayViews();
-    }).catch(function(){}).finally(function(){ if (countsRequest === ck) countsRequest = ""; });
-  }
+  var filter = listParams(true).toString(), key = filter + "|" + dataVersion;
   if (key !== viewKey) {
     viewKey = key; viewSeq++;
-    Object.keys(views).forEach(function(k){ views[k].dirty = true; });
+    Object.keys(views).forEach(function(k){
+      if (views[k].filter !== filter) delete views[k];
+      else views[k].dirty = true;
+    });
+  }
+  if (countsFilter !== filter) {
+    countsFilter = filter; countsKey = ""; counts = {docs:0, links:0};
+  }
+  if (searchTimer) return;
+  var ck = key;
+  if (ck !== countsKey && ck !== countsRequest) {
+    countsRequest = ck;
+    var cp = listParams(true); cp.set("limit", "1");
+    Promise.all([api("/api/docs?" + cp), api("/api/links?" + cp)]).then(function(r){
+      if (ck !== listParams(true).toString() + "|" + dataVersion) return;
+      if (r[0].version !== r[1].version) return;
+      counts = {docs:r[0].total, links:r[1].total}; countsKey = ck; updateCounts();
+    }).catch(function(){}).finally(function(){ if (countsRequest === ck) countsRequest = ""; });
   }
   var kind = state.tab === "over" ? "overview" : state.tab === "docs" ? "docs" : "links";
   requestView(kind, false);
   if (state.tab === "docs" && state.oldOpen) requestView("old", false);
 }
-function requestView(kind, more){
-  var v = views[kind] || (views[kind] = {items:[], total:0, old_total:0, dirty:true});
-  if ((v.busy && v.busy.seq === viewSeq) || (!more && !v.dirty)) return;
+function requestView(kind, more, target){
+  var v = views[kind] || (views[kind] = {filter:listParams(true).toString(), items:[], total:0, old_total:0, dirty:true});
+  var baseLimit = kind === "overview" ? 20 : 50;
+  if (v.busy && v.busy.seq === viewSeq) {
+    if (more && v.dirty) v.busy.target = v.items.length + baseLimit;
+    return;
+  }
+  if (!more && !v.dirty) return;
+  if (more && !target) target = v.items.length + baseLimit;
   var seq = viewSeq, key = viewKey, p = listParams(true);
   var cursor = more && !v.dirty ? v.next_cursor : null;
   if (more && cursor === null && !v.dirty) return;
-  p.set("limit", kind === "overview" ? "20" : "50");
+  p.set("limit", cursor === null ? Math.min(200, Math.max(baseLimit, target || v.items.length)) : baseLimit);
   if (kind !== "links") p.set("old", kind === "old" ? "1" : "0");
   if (cursor !== null) p.set("cursor", cursor);
-  var ticket = {seq:seq};
+  var ticket = {seq:seq, target:target};
   v.busy = ticket;
   api((kind === "links" ? "/api/links?" : "/api/docs?") + p).then(function(r){
     if (seq !== viewSeq || key !== viewKey) return;
-    if (cursor !== null && v.version !== r.version) { v.dirty = true; v.busy = null; requestView(kind, false); return; }
+    if (cursor !== null && v.version !== r.version) { v.dirty = true; v.busy = null; requestView(kind, true, ticket.target); return; }
     var seen = new Set();
     v.items = (cursor === null ? r.items : v.items.concat(r.items)).filter(function(f){ var id = f.path || f.url; if (seen.has(id)) return false; seen.add(id); return true; });
     v.total = r.total; v.old_total = r.old_total || 0; v.next_cursor = r.next_cursor; v.version = r.version; v.dirty = false; v.error = false;
+    if (ticket.target > v.items.length && v.next_cursor && r.items.length) {
+      v.busy = null; requestView(kind, true, ticket.target);
+    }
     displayViews(true);
   }).catch(function(){ if (seq === viewSeq) { v.error = true; displayViews(); } }).finally(function(){ if (v.busy === ticket) v.busy = null; });
 }
@@ -427,8 +448,11 @@ async function load(){
     hideToast("hub");
     applyData(data);
   } catch (error) {
+    if (seq !== loadSeq) return;
     if (!DATA.length) main.textContent = "";
-    main.append(el("p", {text:"Không đọc được dữ liệu: " + error.message}), el("button", {text:"Thử lại", on:load}));
+    var oldError = main.querySelector(".load-error");
+    if (oldError) oldError.remove();
+    main.append(el("div", {class:"load-error"}, el("p", {text:"Không đọc được dữ liệu: " + error.message}), el("button", {text:"Thử lại", on:load})));
   }
 }
 async function change(path, body){
@@ -552,8 +576,14 @@ function buildDrawer(project, currentPath, sessionId){
       if (cached) showFiles(cached.files);
       getSessionFiles(s).then(function(fs){
         if (!drawer.isConnected) return;
-        if (cached && !freshCache) { displayViews(); return; }
-        if (!cached) showFiles(fs);
+        if (!freshCache) {
+          var path = block.contains(document.activeElement) && document.activeElement.dataset.path;
+          showFiles(fs);
+          if (path) {
+            var same = Array.from(block.querySelectorAll("button")).find(function(b){ return b.dataset.path === path; });
+            (same || block.querySelector("summary")).focus({preventScroll:true});
+          }
+        }
         if (drawer.focusCurrent) {
           var current = drawer.focusPath ? Array.from(drawer.querySelectorAll("button[data-path]")).find(function(b){ return b.dataset.path === drawer.focusPath && b.closest("details").dataset.session === drawer.focusSession; }) : drawer.querySelector('button[aria-current="true"]');
           if (current) { current.focus({preventScroll:true}); drawer.focusCurrent = false; }
@@ -579,13 +609,14 @@ function openViewer(f, sessionId){
   var project = owner ? owner.project : state.project;
   var name = base(f.path), content = el("div", {class:"vcontent"});
   var body = el("div", {class:"vbody"}, content);
-  var drawer = buildDrawer(project, f.path, sessionId), drawerTimer;
+  var drawer = buildDrawer(project, f.path, sessionId), drawerTimer, buttonOpened = false;
   var drawerButton = el("button", {text:"Danh sách file", "aria-expanded":"false", on:function(){
     if (drawer.hidden) openDrawer(true); else closeDrawer(false);
   }});
   body.append(el("div", {class:"vedge", "aria-hidden":"true"}), drawer);
   function openDrawer(focus){
     clearTimeout(drawerTimer);
+    if (drawer.hidden) buttonOpened = !!focus;
     drawer.hidden = false;
     drawerButton.setAttribute("aria-expanded", "true");
     if (focus) {
@@ -603,7 +634,9 @@ function openViewer(f, sessionId){
   }
   function wireDrawer(edge){
     edge.addEventListener("mouseenter", function(){ openDrawer(false); });
-    edge.addEventListener("mouseleave", function(){ drawerTimer = setTimeout(function(){ closeDrawer(false); }, 300); });
+    edge.addEventListener("mouseleave", function(){ drawerTimer = setTimeout(function(){
+      if (!buttonOpened || !drawer.contains(document.activeElement)) closeDrawer(false);
+    }, 300); });
   }
   wireDrawer(body.querySelector(".vedge")); wireDrawer(drawer);
   var close = el("button", {text:"Đóng", on:function(){ dlg.close(); }});
@@ -1061,7 +1094,9 @@ function folderMenu(folder, opener){
   }}), el("button", {text:"Xóa thư mục", on:function(){
     if (!confirm("Xóa thư mục “" + folder.name + "”?")) return;
     ui.close();
-    change("/api/folder", {op:"delete", id:folder.id});
+    change("/api/folder", {op:"delete", id:folder.id}).then(function(result){
+      if (result) nav.querySelector(".newfolder").focus();
+    });
   }}));
   ui.finish();
   ui.actions.querySelector("button").focus();
@@ -1144,7 +1179,7 @@ function render(preserve){
   search.value = state.q;
   var regroup = el("button", {text:"Gom nhóm lại bằng agent", on:openRegroup});
   main.append(el("header", {}, el("div", {}, el("h1", {text:state.project}),
-    el("div", {class:"sub", text:all.length + " phiên · " + counts.docs + " tài liệu · " + counts.links + " link"})),
+    el("div", {class:"sub"})),
     el("div", {class:"tools"}, search, regroup)));
   updateNote();
   main.append(filterBar());
@@ -1154,16 +1189,17 @@ function render(preserve){
   main.append(el("section", {class:"card resume"}, el("div", {class:"sub", text:"Làm tiếp từ đây · phiên mới nhất · " + s.tool + " · " + when(s.end)}),
     el("div", {class:"title", text:s.title}), el("div", {class:"said", text:s.last ? "Bạn hỏi lần cuối: “" + s.last + "”" : ""}), acts)); }
   var tabs = el("div", {class:"tabs", role:"tablist"});
-  [["over","Tổng quan"],["docs","Tài liệu (" + counts.docs + ")"],["links","Link (" + counts.links + ")"]].forEach(function(t){
+  [["over","Tổng quan"],["docs","Tài liệu"],["links","Link"]].forEach(function(t){
     tabs.append(el("button", {role:"tab", "data-tab":t[0], "aria-selected":String(state.tab === t[0]), text:t[1], on:function(){ state.tab = t[0]; render(); }}));
   });
   var box = el("div", {id:"results"});
   search.oninput = function(){
     state.q = search.value; viewSeq++; viewKey = "";
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(function(){ searchTimer = null; ensureViews(); renderBody(box); }, 150);
+    searchTimer = setTimeout(function(){ searchTimer = null; ensureViews(); updateCounts(); renderBody(main.querySelector("#results")); }, 150);
   };
   main.append(tabs, box);
+  updateCounts();
   renderBody(box);
   if (preserve) {
     if (focusInfo) restoreFocus(focusInfo);

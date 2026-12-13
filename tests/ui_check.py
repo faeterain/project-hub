@@ -353,6 +353,17 @@ def check_drawer(browser, url, home, out) -> None:
         assert page.locator("dialog.viewer iframe").get_attribute("src") != "/obsolete-drawer-response"
         page.unroute("**/api/view")
         assert page.locator(".vdrawer button[aria-current=true]").inner_text() == "plan.md"
+        # Run the leave callback while keyboard focus is still inside
+        assert page.evaluate("""() => {
+            const drawer = document.querySelector('.vdrawer'), active = document.activeElement;
+            const timer = window.setTimeout;
+            try {
+                window.setTimeout = fn => fn();
+                drawer.dispatchEvent(new MouseEvent('mouseleave'));
+                return !drawer.hidden && drawer.contains(active) && document.activeElement === active;
+            } finally { window.setTimeout = timer; }
+        }""")
+        page.get_by_role("button", name="Danh sách file", exact=True).focus()
         page.mouse.move(1100, 700)
         page.wait_for_selector(".vdrawer[hidden]", state="attached")
         toggle()
@@ -1138,12 +1149,13 @@ def check_folders(browser, url, home, out) -> None:
         for answer in (None, ""):
             folder().get_by_role("button", name="Tùy chọn thư mục").click()
             answers.append(answer)
-            page.get_by_role("button", name="Xóa thư mục", exact=True).click()
+            page.get_by_role("button", name="Xóa thư mục", exact=True).press("Enter")
             if answer is None:
                 assert folder().count() == 1
                 page.get_by_role("button", name="Đóng", exact=True).click()
             else:
                 page.wait_for_selector(".folder", state="detached")
+                page.wait_for_selector(".newfolder:focus")
         assert page.locator(".ungrouped .proj").count() == len(names)
 
         # Untrusted names are literal text
@@ -1227,6 +1239,15 @@ def check_paginated(browser, url, home, srv, out) -> None:
         page.get_by_role("button", name="Danh sách file", exact=True).click()
         page.wait_for_selector('.vdrawer details[data-session="aaa"] button[aria-current="true"]')
         assert sum(path == "/api/session/aaa" for path in requests) == 1, requests
+        # A full reload first paints the cached list, then receives fresh detail
+        page.locator('.vdrawer button:text-is("paginated-002.md")').focus()
+        page.evaluate("""() => {
+            const cached = sessionCache.get('aaa');
+            cached.files = cached.files.filter(f => !f.path.endsWith('/paginated-001.md'));
+            return load();
+        }""")
+        page.locator('.vdrawer button:text-is("paginated-001.md")').wait_for()
+        page.locator('.vdrawer button:focus:text-is("paginated-002.md")').wait_for()
         store.update(home, lambda st: st["renames"].__setitem__("aaa", "Phiên drawer mới"))
         srv.sync.invalidate()
         page.get_by_role("button", name="Cập nhật", exact=True).wait_for()
@@ -1246,6 +1267,16 @@ def check_paginated(browser, url, home, srv, out) -> None:
         page.locator('tr.s[data-id="aaa"]').click()
         page.wait_for_selector("tr.d .doc-name")
         assert sum(path == "/api/session/aaa" for path in requests) == 1, requests
+        # Keep the composing node through an asynchronous overview reply
+        page.locator('tr.s[data-id="aaa"]').hover()
+        search = page.get_by_role("searchbox").element_handle()
+        search.focus()
+        search.dispatch_event("compositionstart")
+        page.evaluate("views.overview.dirty = true; requestView('overview', false)")
+        page.wait_for_function("!views.overview.busy && !views.overview.dirty")
+        assert search.evaluate("e => e === document.activeElement && e === document.querySelector('input[type=search]')")
+        assert page.locator("tr.d").count() == 1
+        search.dispatch_event("compositionend")
         page.evaluate("state.allDocs = true; render()")
         page.evaluate("path => change('/api/doc-state', {path, state:'old'})", str(paths[1]))
         page.locator("tr.d .doc.old").get_by_role("button", name="paginated-001.md", exact=True).wait_for()

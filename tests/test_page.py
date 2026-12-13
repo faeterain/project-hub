@@ -153,6 +153,99 @@ assert.ok(path.includes('cursor=1'));
 assert.deepEqual(views.docs.items.map(f => f.path), ['/first.md','/second.md']);
 """)
 
+    def test_focused_search_survives_expanded_hovered_reply(self):
+        self.run_js("""
+const input = {}, box = {};
+document.activeElement = input;
+document.querySelector = () => null;
+main.querySelector = sel => sel === 'input[type=search]' ? input : sel === '#results' ? box : {};
+window.scrollTo = () => {};
+let draws = 0;
+renderBody = node => { assert.equal(node,box); draws++; };
+render = () => assert.fail('replaced focused search');
+displayViews(true);
+pointerDown = true;
+displayViews(true);
+pointerDown = false;
+maybeFlush();
+assert.equal(draws,2);
+""")
+
+    def test_failed_reload_replaces_retry(self):
+        self.run_js("""
+DATA = [{id:'a'}];
+const errors = [];
+main.append = (...nodes) => errors.push(...nodes);
+main.querySelector = sel => errors.find(e => '.' + e.attrs.class === sel);
+el = (tag,attrs,...children) => ({tag,attrs,children,remove(){ errors.splice(errors.indexOf(this),1); }});
+loadAll = async () => { throw new Error('offline'); };
+await load();
+await load();
+assert.equal(errors.length,1);
+assert.equal(errors[0].children[1].attrs.text,'Thử lại');
+assert.equal(errors[0].children[1].attrs.on,load);
+""")
+
+    def test_project_and_filter_clear_views_before_replies(self):
+        self.run_js("""
+api = () => new Promise(() => {});
+state.project = 'P'; state.tab = 'docs';
+ensureViews();
+for (const change of [{project:'Q'}, {tool:'Codex'}, {q:'abc'}]) {
+  for (const kind of ['docs','links','old','overview']) {
+    requestView(kind,false);
+    Object.assign(views[kind], {items:[{path:'/old'}],total:4,old_total:2,next_cursor:'1'});
+  }
+  counts = {docs:4,links:3};
+  Object.assign(state,change);
+  ensureViews();
+  assert.deepEqual(counts,{docs:0,links:0});
+  assert.deepEqual(views.docs.items,[]);
+  assert.equal(views.docs.total,0);
+  assert.equal(views.docs.old_total,0);
+  assert.ok(!views.docs.next_cursor);
+  assert.ok(!views.links && !views.old && !views.overview);
+}
+""")
+
+    def test_sync_retains_pages_and_more_recovers_version_mismatch(self):
+        self.run_js("""
+const settle = () => new Promise(r => setImmediate(r));
+let version = 1, limits = [];
+state.tab = 'docs'; dataVersion = 1;
+displayViews = updateCounts = () => {};
+api = async path => {
+  const p = new URL(path,'http://local').searchParams;
+  const start = Number(p.get('cursor')), limit = Number(p.get('limit'));
+  if (limit !== 1) limits.push(limit);
+  const items = Array.from({length:limit},(_,i) => ({path:version + '/' + (start+i)}));
+  return {items,total:500,old_total:5,version,next_cursor:String(start+limit)};
+};
+ensureViews(); await settle();
+requestView('docs',true); await settle();
+version = dataVersion = 2;
+ensureViews();
+assert.equal(views.docs.items.length,100);
+assert.equal(views.docs.total,500);
+assert.equal(views.docs.old_total,5);
+assert.equal(counts.docs,500);
+await settle();
+assert.deepEqual(limits,[50,50,100]);
+assert.equal(views.docs.items.length,100);
+version++;
+requestView('docs',true); await settle();
+assert.equal(views.docs.items.length,150);
+assert.ok(views.docs.items.every(f => f.path.startsWith('3/')));
+requestView('docs',true); await settle();
+version++;
+requestView('docs',true); await settle();
+assert.equal(views.docs.items.length,250);
+assert.ok(limits.every(n => n <= 200));
+dataVersion = version;
+ensureViews(); await settle();
+assert.equal(limits.at(-1),200);
+""")
+
     def test_late_query_and_mixed_version_pagination(self):
         self.run_js("""
 const settle = () => new Promise(r => setImmediate(r));

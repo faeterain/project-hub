@@ -162,6 +162,9 @@ def list_files(
         q_fields=("short", "session"),
         accept=accept,
     )
+    pinned = {pin["path"] for pin in data.get("pins", [])
+              if _valid_pin(pin) and pin["project"] == project}
+    items = [item for item in items if item.get("old") or item["path"] not in pinned]
     old_total = sum(1 for item in items if item.get("old"))
     if old == "0":
         items = [item for item in items if not item.get("old")]
@@ -200,6 +203,11 @@ def list_urls(
     return _paginate(items, limit, cursor)
 
 
+def _valid_pin(pin) -> bool:
+    return (isinstance(pin, dict) and isinstance(pin.get("project"), str) and bool(pin["project"])
+            and isinstance(pin.get("path"), str) and bool(pin["path"]))
+
+
 def pinned_files(data: dict) -> list[dict]:
     """Resolve each pin to its newest listed copy."""
     newest = {}
@@ -209,4 +217,4 @@ def pinned_files(data: dict) -> list[dict]:
             if path not in newest or (file.get("at") or "") > (newest[path].get("at") or ""):
                 newest[path] = {**file, "session": session.get("title", ""), "session_id": session.get("id", "")}
     return [{**newest[pin["path"]], "project": pin["project"]}
-            for pin in data.get("pins", []) if pin.get("path") in newest]
+            for pin in data.get("pins", []) if _valid_pin(pin) and pin["path"] in newest]
