@@ -965,6 +965,171 @@ def check_sync(browser, url, home, srv, out) -> None:
     print("sync ok")
 
 
+def check_folders(browser, url, home, out) -> None:
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    # The runner supplies the active server without changing this check's interface
+    srv = check_folders.srv
+    original = store.load(home)["folders"]
+    original_projects = store.load(home)["projects"]
+    errors, alerts, requests = [], [], []
+    answers = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+
+    def dialog(d):
+        if answers:
+            answer = answers.pop(0)
+            d.dismiss() if answer is None else d.accept(answer)
+        else:
+            alerts.append(d.message)
+            d.dismiss()
+
+    page.on("dialog", dialog)
+    page.on("request", lambda r: requests.append(r.post_data_json) if r.method == "POST" and r.url.endswith("/api/folder") else None)
+
+    def folder():
+        return page.locator(".folder").first
+
+    def toggle():
+        return folder().locator(".folder-toggle")
+
+    def reload():
+        page.reload()
+        page.wait_for_selector(".ungrouped")
+
+    def replace(value):
+        store.update(home, lambda x: x.__setitem__("folders", value))
+        srv.sync.invalidate()
+        reload()
+
+    try:
+        page.goto(url)
+        replace([])
+        first = page.locator(".proj").first.get_attribute("data-proj")
+        names = page.evaluate("projects.slice()")
+        answers.append("Công việc")
+        page.get_by_role("button", name="+ Thư mục", exact=True).click()
+        page.wait_for_selector(".folder-toggle:has-text('Công việc')")
+        fid = folder().get_attribute("data-folder")
+        page.locator(".ungrouped .proj").first.drag_to(folder())
+        page.wait_for_selector(".folder .proj")
+        assert store.load(home)["folders"][0]["projects"] == [first]
+        toggle().click()
+        page.wait_for_selector('.folder-toggle[aria-expanded="false"]')
+        reload()
+        page.wait_for_selector('.folder-toggle[aria-expanded="true"]')
+        assert page.evaluate("collapsedFolders().includes(folders[0].id)")
+        toggle().click()
+        page.wait_for_selector('.folder-toggle[aria-expanded="false"]')
+        # A non-current folder stays collapsed across reloads
+        if len(names) > 1:
+            store.update(home, lambda x: x["folders"][0].__setitem__("projects", [names[1]]))
+            srv.sync.invalidate()
+            reload()
+            page.wait_for_selector('.folder-toggle[aria-expanded="false"]')
+            page.evaluate("state.project = projects[1]; render()")
+            page.wait_for_selector('.folder-toggle[aria-expanded="true"]')
+            assert page.evaluate("collapsedFolders().includes(folders[0].id)")
+            toggle().click()
+            page.wait_for_selector('.folder-toggle[aria-expanded="false"]')
+        page.evaluate("localStorage.setItem('hub.folders.collapsed', 'junk')")
+        reload()
+        page.wait_for_selector('.folder-toggle[aria-expanded="true"]')
+        for raw in ('{}', '[1]', 'null'):
+            page.evaluate("v => localStorage.setItem('hub.folders.collapsed', v)", raw)
+            assert page.evaluate("collapsedFolders()") == []
+        page.evaluate("localStorage.removeItem('hub.folders.collapsed')")
+
+        replace([{"id": fid, "name": "Công việc", "projects": names + ["Missing project"]}])
+        assert folder().locator(".proj").count() == len(names)
+        assert page.locator(".ungrouped .proj").count() == 0
+        assert toggle().inner_text().endswith(str(page.evaluate("DATA.length")))
+        assert page.locator(".ungrouped").bounding_box()["height"] >= 36
+        folder().locator(".proj").first.drag_to(page.locator(".ungrouped"))
+        page.wait_for_selector(".ungrouped .proj")
+        assert first not in store.load(home)["folders"][0]["projects"]
+        before = len(requests)
+        folder().locator(".proj").first.drag_to(folder())
+        page.wait_for_function("!dragging")
+        assert len(requests) == before
+
+        # Remove the target after dragstart while the rendered target still exists
+        transfer = page.evaluate_handle("new DataTransfer()")
+        source = page.locator(".ungrouped .proj").first.element_handle()
+        source.dispatch_event("dragstart", {"dataTransfer": transfer})
+        assert page.evaluate("dragging")
+        store.update(home, lambda x: x.__setitem__("folders", []))
+        srv.sync.invalidate()
+        with page.expect_response(lambda r: r.url.endswith("/api/folder") and r.request.post_data_json.get("op") == "assign") as missing:
+            folder().dispatch_event("drop", {"dataTransfer": transfer})
+            source.dispatch_event("dragend", {"dataTransfer": transfer})
+        assert missing.value.status == 404
+        page.wait_for_selector(".folder", state="detached")
+        page.wait_for_function("!dragging")
+        assert not alerts, alerts
+
+        replace([{"id": fid, "name": "Công việc", "projects": []}])
+        page.wait_for_selector(".folder:has-text('Trống')")
+        move = page.locator(".ungrouped .proj-row").first.get_by_role("button", name="Chuyển vào thư mục")
+        move.focus()
+        page.keyboard.press("Enter")
+        page.wait_for_selector("dialog.folder-dialog[open] select")
+        assert page.locator("dialog select").evaluate("e => e === document.activeElement")
+        # arrow keys do not change a select in headless Chromium on macOS
+        page.locator("dialog select").select_option(fid)
+        page.keyboard.press("Tab")
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".folder .proj")
+        folder().get_by_role("button", name="Tùy chọn thư mục").click()
+        answers.append("X" * 60)
+        page.get_by_role("button", name="Đổi tên", exact=True).click()
+        page.wait_for_selector(".folder-toggle:has-text('" + "X" * 60 + "')")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert not page.evaluate(CONTRAST)
+        page.screenshot(path=f"{out}/folders_desktop.png")
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert folder().evaluate("e => getComputedStyle(e).display") == "flex"
+        toggle().click()
+        page.wait_for_selector('.folder-toggle[aria-expanded="false"]')
+        toggle().click()
+        page.wait_for_selector(".folder .proj")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.screenshot(path=f"{out}/folders_mobile.png")
+        assert not page.evaluate(CONTRAST)
+        assert page.locator("nav button").evaluate_all("bs => bs.every(b => { const r = b.getBoundingClientRect(); return r.width >= 24 && r.height >= 24 })")
+        page.screenshot(path=f"{out}/folders_mobile.png")
+        for answer in (None, ""):
+            folder().get_by_role("button", name="Tùy chọn thư mục").click()
+            answers.append(answer)
+            page.get_by_role("button", name="Xóa thư mục", exact=True).click()
+            if answer is None:
+                assert folder().count() == 1
+                page.get_by_role("button", name="Đóng", exact=True).click()
+            else:
+                page.wait_for_selector(".folder", state="detached")
+        assert page.locator(".ungrouped .proj").count() == len(names)
+
+        # Untrusted names are literal text
+        store.update(home, lambda x: x["projects"].append(EVIL))
+        srv.sync.invalidate()
+        replace([{"id": fid, "name": EVIL, "projects": [first]}])
+        assert folder().locator(".clip").first.inner_text() == EVIL
+        assert page.locator(".ungrouped .proj .clip", has_text=EVIL).count() == 1
+        assert not page.locator("nav img").count()
+        page.locator(".ungrouped .move-project").first.click()
+        page.locator("dialog select").select_option("__new__")
+        answers.append("Thư mục từ bàn phím")
+        page.get_by_role("button", name="Chuyển", exact=True).click()
+        page.wait_for_selector(".folder-toggle:has-text('Thư mục từ bàn phím')")
+        page.locator(".folder").last.locator(".proj").wait_for()
+        assert len(store.load(home)["folders"]) == 2
+        assert not (errors or alerts), (errors, alerts)
+    finally:
+        page.close()
+        store.update(home, lambda x: (x.__setitem__("folders", original), x.__setitem__("projects", original_projects)))
+        srv.sync.invalidate()
+    print("folders ok")
+
+
 def main(out: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         home = make_home(Path(tmp))
@@ -1059,6 +1224,8 @@ def main(out: str) -> None:
                     session_path.write_bytes(original_session)
                     store.update(home, lambda x: x.__setitem__("renames", original_renames))
                     srv.sync.invalidate()
+                check_folders.srv = srv
+                check_folders(browser, url, home, out)
                 check_fullscreen(browser, url, home, out)
                 check_slides(browser, url, decks, opened, out)
                 check_viewer_stale(browser, url, home, srv, out)

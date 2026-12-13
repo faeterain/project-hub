@@ -28,6 +28,8 @@ dialog.viewer.fs{margin:0;inset:0;width:100vw;height:100dvh;max-width:none;borde
 @media(hover:none){.viewer.fs .vtop{display:none}.viewer.fs .vhead{position:static;transform:translateY(0)}}
 @media(max-width:760px){.venter{display:none}dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
 #toast{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:min(420px,calc(100vw - 40px))}#toast button{padding:5px 10px;font-size:13px}#toast .toast-close{border-color:transparent;padding:4px 8px;line-height:1}
+.proj-row,.folder-head{display:flex;align-items:center;min-width:0}.proj-row .proj{flex:1;min-width:0;width:0}.move-project,.folder-menu{flex:none;min-width:28px;min-height:28px;padding:2px 6px}.folder{min-width:0}.folder-head{gap:2px}.folder-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;width:0;text-align:left;border:0}.folder-toggle .clip{flex:1;min-width:0}.folder-projects{padding-left:12px}.folder-empty{padding:8px 12px;color:var(--muted)}.ungrouped{min-height:36px}.drop-highlight{background:var(--hover);outline:2px solid #7be39d;outline-offset:-2px;border-radius:8px}.nav-actions{display:flex;gap:4px;margin-top:8px}.nav-actions button{width:auto;flex:1;white-space:nowrap;padding:7px 5px;margin:0;color:var(--muted)}.folder-dialog select{display:block;width:100%;margin:16px 0}.folder-dialog .row-actions{margin-top:16px}
+@media(max-width:760px){.folder{display:flex;flex:none;align-items:flex-start}.folder-head{flex:none;max-width:240px;background:var(--panel);border-radius:8px}.folder-toggle{flex:none;width:auto;max-width:200px}.folder-toggle .clip{max-width:136px}.folder-projects,.ungrouped{display:flex;flex:none;align-items:flex-start}.folder-projects{padding-left:12px}.proj-row{flex:none;max-width:240px}.proj-row .proj{width:auto;max-width:204px}.ungrouped{min-width:36px}.nav-actions{flex:none;margin:0;align-items:flex-start}.newgroup{width:auto;flex:none}.nav-actions button{flex:none}.folder-empty{white-space:nowrap}}
 </style>
 </head>
 <body>
@@ -37,6 +39,8 @@ dialog.viewer.fs{margin:0;inset:0;width:100vw;height:100dvh;max-width:none;borde
 </div>
 <script>
 var TOKEN = "__TOKEN__";
+var folders = [];
+var openFolders = new Set(), folderProject, dragProject = null;
 var DATA = [], projects = [], pins = [], pending = 0, warnings = [];
 var dataVersion = 0, pendingData = null, dragging = false, POLL_MS = window.HUB_POLL_MS || 5000;
 var stale = false, loadSeq = 0, syncTimer = null, ticking = false, syncStopped = false, toastKind = null, hubDismissed = false, pointerDown = false, kbdNav = false, focusBeforeToast = null;
@@ -113,7 +117,11 @@ function describeFocus(ae){
   if (nav.contains(ae)) {
     info.in = "nav";
     if (ae.dataset && ae.dataset.proj) info.sel = '.proj[data-proj="' + CSS.escape(ae.dataset.proj) + '"]';
+    else if (ae.dataset && ae.dataset.move) info.sel = '[data-move="' + CSS.escape(ae.dataset.move) + '"]';
+    else if (ae.dataset && ae.dataset.toggle) info.sel = '[data-toggle="' + CSS.escape(ae.dataset.toggle) + '"]';
+    else if (ae.dataset && ae.dataset.menu) info.sel = '[data-menu="' + CSS.escape(ae.dataset.menu) + '"]';
     else if (ae.classList && ae.classList.contains("newgroup")) info.sel = ".newgroup";
+    else if (ae.classList && ae.classList.contains("newfolder")) info.sel = ".newfolder";
   } else if (main.contains(ae)) {
     info.in = "main";
     if (ae.type === "search") { info.sel = "input[type=search]"; info.start = ae.selectionStart; info.end = ae.selectionEnd; info.dir = ae.selectionDirection; }
@@ -223,7 +231,7 @@ function setStale(next){
   updateNote();
 }
 function applyData(data){
-  DATA = data.sessions; projects = data.projects; pins = data.pins; pending = data.pending; warnings = data.warnings;
+  DATA = data.sessions; projects = data.projects; folders = data.folders || []; pins = data.pins; pending = data.pending; warnings = data.warnings;
   if (data.version !== undefined) dataVersion = data.version;
   if (!projects.includes(state.project)) state.project = projects[0] || null;
   if (state.open !== null && !sessions(state.project).some(function(s){ return s.id === state.open; })) state.open = null;
@@ -307,8 +315,12 @@ async function load(){
   }
 }
 async function change(path, body){
-  try { await api(path, body); await load(); }
-  catch (error) { alert("Không thể hoàn tất: " + error.message); }
+  try { var result = await api(path, body); await load(); return result; }
+  catch (error) {
+    if (path === "/api/folder" && error.status === 404) await load();
+    else alert("Không thể hoàn tất: " + error.message);
+    return null;
+  }
 }
 function getSessionFiles(s){ return Promise.resolve(s.files || []); }
 function getSessionUrls(s){ return Promise.resolve(s.urls || []); }
@@ -796,6 +808,164 @@ async function openApply(){
   } catch (e) { content.textContent = "Không đọc được thay đổi: " + e.message; }
 }
 
+function collapsedFolders(){
+  try {
+    var value = JSON.parse(localStorage.getItem("hub.folders.collapsed") || "[]");
+    return Array.isArray(value) && value.every(function(id){ return typeof id === "string"; }) ? value : [];
+  } catch (e) { return []; }
+}
+function setCollapsed(id, on){
+  var ids = collapsedFolders().filter(function(x){ return x !== id; });
+  if (on) ids.push(id);
+  try { localStorage.setItem("hub.folders.collapsed", JSON.stringify(ids)); } catch (e) {}
+}
+function projectFolder(project){
+  return folders.find(function(f){ return f.projects.includes(project); }) || null;
+}
+function clearDrops(){
+  nav.querySelectorAll(".drop-highlight").forEach(function(t){ t.classList.remove("drop-highlight"); });
+}
+function dropTarget(target, id){
+  target.ondragover = function(e){
+    if (!dragging || !dragProject) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    target.classList.add("drop-highlight");
+  };
+  target.ondragleave = function(e){
+    if (!target.contains(e.relatedTarget)) target.classList.remove("drop-highlight");
+  };
+  target.ondrop = function(e){
+    e.preventDefault();
+    var project = dragProject;
+    clearDrops();
+    if (project) assignFolder(project, id);
+  };
+}
+async function assignFolder(project, id){
+  var current = projectFolder(project);
+  if ((current ? current.id : null) === id) return;
+  await change("/api/folder", {op:"assign", project:project, folder_id:id});
+}
+function folderDialog(title, opener){
+  var focus = describeFocus(opener), dlg = el("dialog", {class:"folder-dialog", "aria-label":title}, el("h2", {text:title}));
+  var actions = el("div", {class:"row-actions"});
+  function close(){ dlg.close(); }
+  dlg.addEventListener("close", function(){
+    dlg.remove();
+    onDialogClose(dlg);
+    restoreFocus(focus);
+    maybeFlush();
+  });
+  document.body.append(dlg);
+  dlg.showModal();
+  mountToast();
+  return {dlg:dlg, actions:actions, close:close, finish:function(){
+    actions.append(el("button", {text:"Đóng", on:close}));
+    dlg.append(actions);
+  }};
+}
+function moveProject(project, opener){
+  var ui = folderDialog("Chuyển vào thư mục", opener), current = projectFolder(project);
+  var select = el("select", {"aria-label":"Thư mục"}, el("option", {value:"", text:"Không thư mục"}));
+  folders.forEach(function(f){ select.append(el("option", {value:f.id, text:f.name})); });
+  select.append(el("option", {value:"__new__", text:"Thư mục mới…"}));
+  select.value = current ? current.id : "";
+  ui.dlg.append(select);
+  var submit = el("button", {text:"Chuyển", on:async function(){
+    var id = select.value || null;
+    if (id === "__new__") {
+      var name = (prompt("Tên thư mục mới") || "").trim();
+      if (!name) return;
+      submit.disabled = true;
+      var result = await change("/api/folder", {op:"create", name:name});
+      submit.disabled = false;
+      if (!result) return;
+      id = result.id;
+    }
+    ui.close();
+    await assignFolder(project, id);
+  }});
+  ui.actions.append(submit);
+  ui.finish();
+  select.focus();
+}
+function folderMenu(folder, opener){
+  var ui = folderDialog("Tùy chọn thư mục", opener);
+  ui.actions.append(el("button", {text:"Đổi tên", on:function(){
+    var name = prompt("Tên thư mục", folder.name);
+    if (name === null || !name.trim()) return;
+    ui.close();
+    change("/api/folder", {op:"rename", id:folder.id, name:name.trim()});
+  }}), el("button", {text:"Xóa thư mục", on:function(){
+    if (!confirm("Xóa thư mục “" + folder.name + "”?")) return;
+    ui.close();
+    change("/api/folder", {op:"delete", id:folder.id});
+  }}));
+  ui.finish();
+  ui.actions.querySelector("button").focus();
+}
+function projectRow(p){
+  var list = sessions(p);
+  var b = el("button", {class:"proj" + (p === state.project ? " on" : ""), draggable:"true", style:"--c:" + (COLORS[p] || "#888"), "data-proj":p, "aria-current":String(p === state.project)},
+    el("i"), el("span", {class:"clip", text:p}), el("span", {class:"when", text:list.length ? when(list[0].end) : "Không có phiên"}), el("span", {class:"n mono", text:String(list.length)}));
+  b.onclick = function(){ state.project = p; state.open = null; state.q = ""; state.limit = 30; render(); };
+  b.ondragstart = function(e){
+    dragging = true;
+    dragProject = p;
+    e.dataTransfer.setData("text/plain", p);
+    e.dataTransfer.effectAllowed = "move";
+  };
+  b.ondragend = function(){
+    dragging = false;
+    dragProject = null;
+    clearDrops();
+    maybeFlush();
+  };
+  var move = el("button", {class:"move-project", "data-move":p, text:"⋯", "aria-label":"Chuyển vào thư mục"});
+  move.onclick = function(){ moveProject(p, move); };
+  return el("div", {class:"proj-row"}, b, move);
+}
+function renderNav(){
+  if (folderProject !== state.project) {
+    folderProject = state.project;
+    var current = projectFolder(state.project);
+    if (current) openFolders.add(current.id);
+  }
+  nav.append(el("div", {class:"brand", text:"Project Hub"}));
+  folders.forEach(function(f){
+    var members = projects.filter(function(p){ return f.projects.includes(p); });
+    var open = openFolders.has(f.id) || !collapsedFolders().includes(f.id);
+    var total = DATA.filter(function(s){ return members.includes(s.project); }).length;
+    var group = el("div", {class:"folder", "data-folder":f.id});
+    var toggle = el("button", {class:"folder-toggle", "data-toggle":f.id, "aria-expanded":String(open)},
+      el("span", {text:open ? "▾" : "▸", "aria-hidden":"true"}), el("span", {class:"clip", text:f.name}), el("span", {class:"mono", text:String(total)}));
+    toggle.onclick = function(){
+      openFolders.delete(f.id);
+      setCollapsed(f.id, open);
+      render(true);
+    };
+    var menu = el("button", {class:"folder-menu", "data-menu":f.id, text:"⋯", "aria-label":"Tùy chọn thư mục"});
+    menu.onclick = function(){ folderMenu(f, menu); };
+    group.append(el("div", {class:"folder-head"}, toggle, menu));
+    if (open) {
+      var content = el("div", {class:"folder-projects"});
+      members.forEach(function(p){ content.append(projectRow(p)); });
+      if (!members.length) content.append(el("div", {class:"folder-empty", text:"Trống"}));
+      group.append(content);
+    }
+    dropTarget(group, f.id);
+    nav.append(group);
+  });
+  var ungrouped = el("div", {class:"ungrouped", "aria-label":"Không thư mục"});
+  projects.filter(function(p){ return !projectFolder(p); }).forEach(function(p){ ungrouped.append(projectRow(p)); });
+  dropTarget(ungrouped, null);
+  nav.append(ungrouped);
+  nav.append(el("div", {class:"nav-actions"},
+    el("button", {class:"newgroup", text:"+ Nhóm mới", on:function(){ var n = (prompt("Tên nhóm mới") || "").trim(); if (n && projects.indexOf(n) < 0) { state.project = n; change("/api/project", {name:n}); } }}),
+    el("button", {class:"newfolder", text:"+ Thư mục", on:function(){ var n = (prompt("Tên thư mục mới") || "").trim(); if (n) change("/api/folder", {op:"create", name:n}); }})));
+}
+
 function render(preserve){
   var sy = 0, sx = 0, nt = 0, nl = 0, focusInfo = null;
   if (preserve) {
@@ -806,15 +976,7 @@ function render(preserve){
     if (det) state.oldOpen = det.open;
   }
   nav.textContent = ""; main.textContent = "";
-  nav.append(el("div", {class:"brand", text:"Project Hub"}));
-  projects.forEach(function(p){
-    var list = sessions(p);
-    var b = el("button", {class:"proj" + (p === state.project ? " on" : ""), style:"--c:" + (COLORS[p] || "#888"), "data-proj":p, "aria-current":String(p === state.project)},
-      el("i"), el("span", {class:"clip", text:p}), el("span", {class:"when", text:list.length ? when(list[0].end) : "Không có phiên"}), el("span", {class:"n mono", text:String(list.length)}));
-    b.onclick = function(){ state.project = p; state.open = null; state.q = ""; state.limit = 30; render(); };
-    nav.append(b);
-  });
-  nav.append(el("button", {class:"newgroup", text:"+ Nhóm mới", on:function(){ var n = (prompt("Tên nhóm mới") || "").trim(); if (n && projects.indexOf(n) < 0) { state.project = n; change("/api/project", {name:n}); } }}));
+  renderNav();
   var all = sessions(state.project), files = projectFiles(true), links = projectLinks();
   var search = el("input", {type:"search", placeholder:"Tìm phiên, file, link", "aria-label":"Tìm trong project"});
   search.value = state.q;
