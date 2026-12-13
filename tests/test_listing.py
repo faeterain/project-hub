@@ -139,6 +139,20 @@ def _sample_data() -> dict:
 
 
 class ListingTests(unittest.TestCase):
+    def test_pinned_files_skips_unlisted(self):
+        data = _sample_data()
+        data["pins"] = [{"project": "P", "path": "/missing.md"}]
+        self.assertEqual(listing.pinned_files(data), [])
+
+    def test_pinned_files_uses_pin_project_and_newest_copy(self):
+        data = _sample_data()
+        path = "/Users/demo/Work/CCodex/shared.md"
+        data["pins"] = [{"project": "Pinned project", "path": path}]
+        result = listing.pinned_files(data)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0], {**data["sessions"][1]["files"][0],
+                                   "project": "Pinned project", "session": "Beta review", "session_id": "s2"})
+
     def test_summary_has_counts_not_lists(self):
         data = _sample_data()
         summary = listing.session_summary(data["sessions"][0])

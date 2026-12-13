@@ -198,3 +198,15 @@ def list_urls(
         accept=lambda _s, _u: True,
     )
     return _paginate(items, limit, cursor)
+
+
+def pinned_files(data: dict) -> list[dict]:
+    """Resolve each pin to its newest listed copy."""
+    newest = {}
+    for session in data.get("sessions", []):
+        for file in session.get("files") or ():
+            path = file.get("path")
+            if path not in newest or (file.get("at") or "") > (newest[path].get("at") or ""):
+                newest[path] = {**file, "session": session.get("title", ""), "session_id": session.get("id", "")}
+    return [{**newest[pin["path"]], "project": pin["project"]}
+            for pin in data.get("pins", []) if pin.get("path") in newest]

@@ -254,6 +254,12 @@ class _Handler(BaseHTTPRequestHandler):
                     since = 0
                 self._send_json(200, self.server.sync.changed_since(since))
                 return
+            if path == "/api/meta":
+                version, data = self.server.sync.current()
+                meta = {key: data.get(key, default) for key, default in (
+                    ("projects", []), ("pins", []), ("folders", []), ("pending", 0), ("warnings", []))}
+                self._send_json(200, {**meta, "version": version, "pinned": listing.pinned_files(data)})
+                return
             if path == "/api/data":
                 version, data = self.server.sync.current()
                 payload = {**data, "version": version}

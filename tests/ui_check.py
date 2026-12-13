@@ -133,8 +133,9 @@ def check_fullscreen(browser, url, home, out) -> None:
     page.route("**/api/file-stamp?*", lambda r: r.fulfill(json=stamp))
 
     def open_doc(name):
-        page.evaluate("""name => {
-            const f = DATA.flatMap(s => s.files || []).find(f => f.path.endsWith('/' + name));
+        page.evaluate("""async name => {
+            const all = await Promise.all(DATA.map(async s => (await getSessionFiles(s)).map(f => ({...f, session_id:s.id}))));
+            const f = all.flat().find(f => f.path.endsWith('/' + name));
             if (!f) throw new Error('Missing listed document');
             openViewer(f);
         }""", name)
@@ -252,7 +253,8 @@ def check_fullscreen(browser, url, home, out) -> None:
         try:
             touch.goto(url)
             touch.wait_for_selector("nav button")
-            touch.evaluate("openViewer(DATA.flatMap(s => s.files || []).find(f => f.path.endsWith('/plan.md')))")
+            touch.evaluate("async () => openViewer((await Promise.all(DATA.map(getSessionFiles))).flat().find(f => f.path.endsWith('/plan.md')))")
+            assert touch.locator(".vedge").evaluate("e => getComputedStyle(e).display") == "none"
             touch.get_by_role("button", name="Toàn màn hình", exact=True).click()
             touch.wait_for_function("""() => {
                 const d = document.querySelector('dialog.viewer.fs');
@@ -260,6 +262,7 @@ def check_fullscreen(browser, url, home, out) -> None:
                 const h = d.querySelector('.vhead');
                 return matchMedia('(hover:none)').matches && getComputedStyle(h).position === 'static' &&
                     getComputedStyle(d.querySelector('.vtop')).display === 'none' &&
+                    getComputedStyle(d.querySelector('.vedge')).display === 'none' &&
                     d.querySelector('.vbody').getBoundingClientRect().top >= h.getBoundingClientRect().bottom;
             }""")
         finally:
@@ -277,9 +280,9 @@ def check_drawer(browser, url, home, out) -> None:
     page.add_init_script("window.HUB_POLL_MS = 300")
 
     def open_doc(name, session="aaa"):
-        page.evaluate("""([name, id]) => {
+        page.evaluate("""async ([name, id]) => {
             const s = DATA.find(s => s.id === id);
-            openViewer(s.files.find(f => f.path.endsWith('/' + name)), id);
+            openViewer((await sessionDetail(s)).files.find(f => f.path.endsWith('/' + name)), id);
         }""", [name, session])
         page.wait_for_selector("dialog.viewer iframe")
 
@@ -297,7 +300,7 @@ def check_drawer(browser, url, home, out) -> None:
     try:
         page.goto(url)
         page.wait_for_selector("nav button")
-        page.wait_for_function("DATA.some(s => s.id === 'bbb' && (s.files || []).some(f => f.path.endsWith('/drawer.md')))")
+        page.wait_for_function("async () => { const s = DATA.find(s => s.id === 'bbb'); return s && (await getSessionFiles(s)).some(f => f.path.endsWith('/drawer.md')); }")
         page.evaluate("""() => {
             state.project = 'C-CodeX';
             window.drawerLoads = {};
@@ -417,8 +420,9 @@ def check_viewer_stale(browser, url, home, srv, out) -> None:
                 pass
 
     def open_doc(name):
-        page.evaluate("""name => {
-            const f = DATA.flatMap(s => s.files || []).find(f => f.path.endsWith('/' + name));
+        page.evaluate("""async name => {
+            const all = await Promise.all(DATA.map(async s => (await getSessionFiles(s)).map(f => ({...f, session_id:s.id}))));
+            const f = all.flat().find(f => f.path.endsWith('/' + name));
             if (!f) throw new Error('Missing listed document');
             openViewer(f);
         }""", name)
@@ -570,7 +574,8 @@ def check_sync(browser, url, home, srv, out) -> None:
     delayed_ok = page.evaluate("""() => new Promise(resolve => {
         const orig = window.getSessionFiles;
         let done;
-        window.getSessionFiles = s => new Promise(r => { done = () => r(s.files || []); });
+        window.getSessionFiles = s => new Promise(r => { done = () => orig(s).then(r); });
+        sessionCache.clear(); previousSessions.clear();
         state.open = 'aaa';
         render();
         const tbl = document.querySelector('main table');
@@ -630,6 +635,20 @@ def check_sync(browser, url, home, srv, out) -> None:
     assert "Sync expanded v2" in page.locator("tr.s[aria-expanded=true]").inner_text(), "different row expanded after apply"
     assert page.evaluate("window.scrollY") == sy, "scrollY changed on apply"
     assert page.locator("input[type=search]").input_value() == "Cập nhật", "search value changed on apply"
+    wait_polls(2)
+    assert page.locator("#toast").count() == 0, "view replies re-showed hub toast after apply"
+    # A user-requested view renders while the session remains expanded in state.
+    page.fill("input[type=search]", "")
+    with page.expect_response(lambda r: "/api/docs?" in r.url and "limit=50" in r.url):
+        page.click(".tabs button[data-tab=docs]")
+    page.wait_for_selector("#results .doc-name", timeout=5000)
+    assert page.evaluate("state.open") == "aaa", "tab switch forgot expanded session"
+    wait_polls(2)
+    assert page.locator("#toast").count() == 0, "tab reply showed a hub toast"
+    page.click(".tabs button[data-tab=over]")
+    page.wait_for_selector("tr.d")
+    page.fill("input[type=search]", "Cập nhật")
+    page.evaluate("document.activeElement && document.activeElement.blur()")
     # close button hides toast and it stays hidden on subsequent ticks
     rename("aaa", "Sync closed toast")
     page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
@@ -663,6 +682,8 @@ def check_sync(browser, url, home, srv, out) -> None:
     page.locator("tr.d select[aria-label='Chuyển sang nhóm']").select_option("Chưa phân loại")
     page.wait_for_selector("tr.d", state="detached", timeout=5000)
     assert page.evaluate("state.open") is None, "state.open was not cleared after moving session"
+    # the pointer is still over the session table, which counts as reading
+    page.mouse.move(5, 5)
     store.update(home, lambda x: (x["choices"].__setitem__("bbb", "C-CodeX"), x["moves"].pop("bbb", None)))
     srv.sync.invalidate()
     page.wait_for_selector("text=Sync unblocked search", timeout=5000)
@@ -685,11 +706,11 @@ def check_sync(browser, url, home, srv, out) -> None:
     page.keyboard.press("Tab")
     nav_focus_ok = page.evaluate("document.querySelector('nav').contains(document.activeElement) && document.activeElement.matches(':focus-visible')")
     assert nav_focus_ok, "Tab did not focus-visible a nav item"
-    nav_proj_text = page.evaluate("window.__navFocus = document.activeElement; document.activeElement.textContent")
+    nav_proj_text = page.evaluate("window.__navFocus = document.activeElement.outerHTML; document.activeElement.textContent")
     rename("bbb", "Sync nav kbd")
     page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
     assert page.locator("text=Sync nav kbd").count() == 0, "applied while nav had keyboard focus"
-    assert page.evaluate("document.activeElement === window.__navFocus"), "nav keyboard focus dropped"
+    assert page.evaluate("document.activeElement.outerHTML === window.__navFocus"), "nav keyboard focus dropped"
     page.locator("#toast button.primary").focus()
     page.keyboard.press("Enter")
     page.wait_for_selector("text=Sync nav kbd", timeout=5000)
@@ -702,11 +723,12 @@ def check_sync(browser, url, home, srv, out) -> None:
     page.keyboard.press("Tab")
     main_focus_ok = page.evaluate("document.querySelector('main').contains(document.activeElement) && document.activeElement.matches(':focus-visible')")
     assert main_focus_ok, "Tab did not focus-visible a main control"
-    page.evaluate("window.__mainFocus = document.activeElement")
+    # a late reply may rebuild a control, so compare what is focused and not the node
+    page.evaluate("window.__mainFocus = document.activeElement.outerHTML")
     rename("bbb", "Sync main kbd")
     page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
     assert page.locator("text=Sync main kbd").count() == 0, "applied while main control had keyboard focus"
-    assert page.evaluate("document.activeElement === window.__mainFocus"), "main keyboard focus dropped"
+    assert page.evaluate("document.activeElement.outerHTML === window.__mainFocus"), "main keyboard focus dropped"
     page.evaluate("document.activeElement && document.activeElement.blur()")
     page.wait_for_selector("text=Sync main kbd", timeout=5000)
     page.wait_for_selector("#toast", state="detached", timeout=5000)
@@ -1049,7 +1071,8 @@ def check_folders(browser, url, home, out) -> None:
             assert toggle().locator(".mono").inner_text() == str(total)
             assert total < page.evaluate("DATA.length")
         page.evaluate("Object.assign(state, {tool:'', from:'', to:''}); render()")
-        assert page.locator(".ungrouped").bounding_box()["height"] >= 36
+        # a late count reply re-renders the sidebar, so measure inside the page
+        page.wait_for_function("document.querySelector('.ungrouped').getBoundingClientRect().height >= 36")
         folder().locator(".proj").first.drag_to(page.locator(".ungrouped"))
         page.wait_for_selector(".ungrouped .proj")
         assert first not in store.load(home)["folders"][0]["projects"]
@@ -1143,6 +1166,153 @@ def check_folders(browser, url, home, out) -> None:
         store.update(home, lambda x: (x.__setitem__("folders", original), x.__setitem__("projects", original_projects)))
         srv.sync.invalidate()
     print("folders ok")
+
+
+def check_paginated(browser, url, home, srv, out) -> None:
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    page.add_init_script("window.HUB_POLL_MS = 300")
+    requests, errors = [], []
+    page.on("request", lambda r: requests.append(r.url.split(url.rstrip("/"))[-1]))
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    log = home / ".claude/projects/p/aaa.jsonl"
+    original_log = log.read_bytes()
+    original_store = store.load(home)
+    paths = [home / f"Work/CCodex/paginated-{i:03d}.md" for i in range(61)]
+    for path in paths:
+        path.write_text("# Pagination\n", encoding="utf-8")
+    list_files(home, paths)
+    store.update(home, lambda st: (st.__setitem__("pins", []), st["doc_state"].__setitem__(str(paths[-1]), "old")))
+    srv.sync.invalidate()
+
+    def idle():
+        page.mouse.move(5, 5)
+        page.evaluate("document.activeElement && document.activeElement.blur()")
+
+    def select_project():
+        page.wait_for_selector("nav button")
+        page.locator('nav .proj[data-proj="C-CodeX"]').click()
+        idle()
+
+    try:
+        page.goto(url)
+        select_project()
+        page.wait_for_function("counts.docs > 0 && counts.links > 0 && views.overview && views.overview.total > 0")
+        page.get_by_role("heading", name="Tài liệu mới nhất", exact=True).wait_for()
+        assert "/api/data" not in requests
+        assert page.evaluate("DATA.every(s => !('files' in s) && !('urls' in s))")
+        page.get_by_role("searchbox").fill("paginated-")
+        idle()
+        page.wait_for_function("views.overview && views.overview.total === 60 && views.overview.items.length === 20")
+        page.get_by_role("button", name="Xem tất cả 60 tài liệu", exact=True).click()
+        idle()
+        page.wait_for_function("views.docs && views.docs.total === 60 && views.docs.items.length === 50")
+        page.get_by_role("button", name="Tải thêm", exact=True).click()
+        idle()
+        page.wait_for_function("views.docs.items.length === 60")
+        assert page.evaluate("new Set(views.docs.items.map(f => f.path)).size === 60")
+        page.get_by_text("Cũ (1 file)", exact=True).click()
+        idle()
+        page.wait_for_selector("details .doc-name:text-is('paginated-060.md')")
+        page.get_by_label("Hiện cả file nháp").check()
+        idle()
+        page.wait_for_function("state.showDraft && views.docs && !views.docs.dirty")
+        assert any("drafts=1" in path for path in requests)
+        page.get_by_text("Cũ (1 file)", exact=True).wait_for()
+
+        # A Docs item supplies its owner without fetching every session
+        page.evaluate("sessionCache.clear(); sessionRequests.clear()")
+        requests.clear()
+        page.get_by_role("button", name="paginated-000.md", exact=True).click()
+        page.wait_for_selector("dialog.viewer iframe")
+        page.get_by_role("button", name="Danh sách file", exact=True).click()
+        page.wait_for_selector('.vdrawer details[data-session="aaa"] button[aria-current="true"]')
+        assert sum(path == "/api/session/aaa" for path in requests) == 1, requests
+        store.update(home, lambda st: st["renames"].__setitem__("aaa", "Phiên drawer mới"))
+        srv.sync.invalidate()
+        page.get_by_role("button", name="Cập nhật", exact=True).wait_for()
+        page.get_by_role("button", name="Cập nhật", exact=True).click()
+        page.locator('.vdrawer details[data-session="aaa"] summary').get_by_text("Phiên drawer mới", exact=True).wait_for()
+        page.evaluate("document.querySelector('dialog.viewer').close()")
+        page.wait_for_selector("dialog.viewer", state="detached")
+
+        page.get_by_role("searchbox").fill("")
+        page.get_by_role("tab", name="Tổng quan", exact=True).click()
+        idle()
+        page.evaluate("sessionCache.clear(); previousSessions.clear()")
+        requests.clear()
+        page.locator('tr.s[data-id="aaa"]').click()
+        page.wait_for_selector("tr.d .doc-name")
+        page.locator('tr.s[data-id="aaa"]').click()
+        page.locator('tr.s[data-id="aaa"]').click()
+        page.wait_for_selector("tr.d .doc-name")
+        assert sum(path == "/api/session/aaa" for path in requests) == 1, requests
+        page.evaluate("state.allDocs = true; render()")
+        page.evaluate("path => change('/api/doc-state', {path, state:'old'})", str(paths[1]))
+        page.locator("tr.d .doc.old").get_by_role("button", name="paginated-001.md", exact=True).wait_for()
+        requests.clear()
+        store.update(home, lambda st: st["renames"].__setitem__("aaa", "Đổi phiên phân trang"))
+        srv.sync.invalidate()
+        idle()
+        page.get_by_role("button", name="Cập nhật", exact=True).wait_for()
+        assert any(path.startswith("/api/changes?since=") for path in requests), requests
+        assert "/api/meta" in requests and "/api/session/aaa" in requests
+        assert not any(path.startswith("/api/sessions?") for path in requests), requests
+        assert not any(path.startswith("/api/session/") and path != "/api/session/aaa" for path in requests), requests
+        page.get_by_role("button", name="Cập nhật", exact=True).click()
+        page.locator('tr.s[data-id="aaa"]').get_by_text("Đổi phiên phân trang", exact=True).wait_for()
+        page.locator('tr.s[data-id="aaa"]').click()
+
+        # A newly listed path is allowed by the viewer immediately
+        new = home / "Work/CCodex/paginated-new.md"
+        new.write_text("# New document\n", encoding="utf-8")
+        paths.append(new)
+        before_version = page.evaluate("dataVersion")
+        list_files(home, [new])
+        srv.sync.invalidate()
+        idle()
+        page.wait_for_function("version => dataVersion !== version", arg=before_version)
+        page.get_by_role("searchbox").fill("paginated-new")
+        page.get_by_role("tab", name="Tài liệu", exact=False).click()
+        idle()
+        page.get_by_role("button", name="paginated-new.md", exact=True).wait_for()
+        with page.expect_response(lambda r: r.url.endswith("/api/view")) as response:
+            page.get_by_role("button", name="paginated-new.md", exact=True).click()
+        assert response.value.status == 200
+        page.evaluate("document.querySelector('dialog.viewer').close()")
+        page.wait_for_selector("dialog.viewer", state="detached")
+        page.get_by_role("button", name="Đánh dấu cũ", exact=True).click()
+        idle()
+        page.wait_for_function("views.docs && views.docs.total === 0 && !views.docs.dirty")
+        page.get_by_text("Cũ (1 file)", exact=True).wait_for()
+
+        # Hold an older search reply until the latest query has rendered
+        held = []
+        def delay_query(route):
+            if "q=paginated-0&" in route.request.url or route.request.url.endswith("q=paginated-0"):
+                held.append(route)
+            else:
+                route.continue_()
+        page.route("**/api/docs?*", delay_query)
+        with page.expect_request(lambda r: "q=paginated-0" in r.url):
+            page.get_by_role("searchbox").fill("paginated-0")
+        page.get_by_role("searchbox").fill("paginated-019")
+        page.wait_for_function("views.docs && views.docs.total === 1 && views.docs.items[0].path.endsWith('/paginated-019.md')")
+        for route in held:
+            with page.expect_response(lambda r: r.url == route.request.url):
+                route.continue_()
+        page.wait_for_function("views.docs.total === 1 && views.docs.items[0].path.endsWith('/paginated-019.md')")
+        assert page.locator("#results .doc-name").all_text_contents() == ["paginated-019.md"]
+        assert not errors, errors
+        assert "/api/data" not in requests
+        page.screenshot(path=f"{out}/paginated.png")
+    finally:
+        page.close()
+        log.write_bytes(original_log)
+        store.update(home, lambda st: (st.clear(), st.update(original_store)))
+        for path in paths:
+            path.unlink(missing_ok=True)
+        srv.sync.invalidate()
+    print("paginated ok")
 
 
 def main(out: str) -> None:
@@ -1245,6 +1415,7 @@ def main(out: str) -> None:
                 check_slides(browser, url, decks, opened, out)
                 check_viewer_stale(browser, url, home, srv, out)
                 check_sync(browser, url, home, srv, out)
+                check_paginated(browser, url, home, srv, out)
                 browser.close()
         finally:
             srv.sync.stop()

@@ -57,6 +57,18 @@ class ServerTests(unittest.TestCase):
     def post(self, path: str, body, token: str | None = "DEFAULT", host: str | None = None):
         return self._req("POST", path, body=body, token=token, host=host)
 
+    def test_meta_endpoint_shape(self):
+        self.assertEqual(self.get("/api/meta", token=None)[0], 403)
+        self.assertEqual(self.get("/api/meta", token="wrong")[0], 403)
+        path = str(self.home / "Work/CCodex/plan.md")
+        self.post("/api/pin", {"project": "C-CodeX", "path": path, "on": True})
+        status, meta = self.get("/api/meta")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(meta), {"version", "projects", "pins", "pinned", "folders", "pending", "warnings"})
+        self.assertEqual(meta["pinned"][0]["path"], path)
+        self.assertEqual(meta["pinned"][0]["session_id"], "aaa")
+        self.assertEqual(meta["version"], self.get("/api/version")[1]["version"])
+
     def test_guard(self):
         self.assertEqual(self.get("/api/data", token=None)[0], 403)
         self.assertEqual(self.get("/api/data", host="evil.test")[0], 403)

@@ -25,7 +25,7 @@ dialog.viewer.fs{margin:0;inset:0;width:100vw;height:100dvh;max-width:none;borde
 .viewer.fs .vtop:hover~.vhead,.viewer.fs.fs-armed .vhead:hover,.viewer.fs .vhead:has(:focus-visible){transform:translateY(0)}
 .viewer.fs .vexit{display:block}.viewer.fs .venter{display:none}
 .vedge{position:absolute;left:0;top:0;bottom:0;width:16px;z-index:1}.vdrawer{position:absolute;inset:0 auto 0 0;width:min(320px, 100%);z-index:2;overflow:auto;background:var(--panel);border-right:1px solid var(--line);box-shadow:8px 0 24px #0006}.vdrawer[hidden]{display:none}.vdrawer summary{padding:12px 16px;overflow-wrap:anywhere}.vdrawer summary .sub{display:block}.vdrawer button{display:block;width:calc(100% - 16px);margin:4px 8px;text-align:left;overflow-wrap:anywhere}.vdrawer button[aria-current=true]{background:var(--hover);border-color:var(--muted)}
-@media(hover:none){.viewer.fs .vtop{display:none}.viewer.fs .vhead{position:static;transform:translateY(0)}}
+@media(hover:none){.viewer.fs .vedge,.viewer .vedge{display:none}.viewer.fs .vtop{display:none}.viewer.fs .vhead{position:static;transform:translateY(0)}}
 @media(max-width:760px){.venter{display:none}dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
 #toast{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:min(420px,calc(100vw - 40px))}#toast button{padding:5px 10px;font-size:13px}#toast .toast-close{border-color:transparent;padding:4px 8px;line-height:1}
 .proj-row,.folder-head{display:flex;align-items:center;min-width:0}.proj-row .proj{flex:1;min-width:0;width:0}.move-project,.folder-menu{flex:none;min-width:28px;min-height:28px;padding:2px 6px}.move-project,.folder-menu{border-color:transparent;color:var(--faint)}@media(hover:hover){.move-project,.folder-menu{opacity:0}.proj-row:hover .move-project,.proj-row:focus-within .move-project,.folder-head:hover .folder-menu,.folder-head:focus-within .folder-menu{opacity:1}}.folder{min-width:0}.folder-head{gap:2px}.folder-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;width:0;text-align:left;border:0}.folder-toggle .clip{flex:1;min-width:0}.folder-projects{padding-left:12px}.folder-empty{padding:8px 12px;color:var(--muted)}.ungrouped{min-height:36px}.drop-highlight{background:var(--hover);outline:2px solid #7be39d;outline-offset:-2px;border-radius:8px}.nav-actions{display:flex;gap:4px;margin-top:8px}.nav-actions button{width:auto;flex:1;white-space:nowrap;padding:7px 5px;margin:0;color:var(--muted)}.folder-dialog select{display:block;width:100%;margin:16px 0}.folder-dialog .row-actions{margin-top:16px}
@@ -41,7 +41,100 @@ dialog.viewer.fs{margin:0;inset:0;width:100vw;height:100dvh;max-width:none;borde
 var TOKEN = "__TOKEN__";
 var folders = [];
 var openFolders = new Set(), folderProject, dragProject = null;
-var DATA = [], projects = [], pins = [], pending = 0, warnings = [];
+var DATA = [], projects = [], pins = [], pending = 0, warnings = [], pinnedFiles = [];
+var previousSessions = new Map();
+var sessionCache = new Map(), sessionRequests = new Map(), cacheEpoch = 0;
+var views = {}, viewKey = "", viewSeq = 0, searchTimer, pendingView = null;
+var counts = {docs:0, links:0}, countsKey = "", countsRequest = "";
+function sortedSessions(items){ return items.slice().sort(function(a,b){ return b.end.localeCompare(a.end); }); }
+async function loadAll(){
+  for (var attempt = 0; attempt < 8; attempt++) {
+    var meta = await api("/api/meta"), items = [], cursor = null, consistent = true;
+    do {
+      var page = await api("/api/sessions?limit=200" + (cursor === null ? "" : "&cursor=" + encodeURIComponent(cursor)));
+      if (page.version !== meta.version) { consistent = false; break; }
+      items = items.concat(page.items); cursor = page.next_cursor;
+    } while (cursor !== null);
+    if (consistent) return Object.assign({}, meta, {sessions:sortedSessions(items), clearCache:true});
+  }
+  throw new Error("Dữ liệu đang thay đổi, hãy thử lại");
+}
+async function changedData(){
+  var delta = await api("/api/changes?since=" + encodeURIComponent(dataVersion));
+  if (delta.reset || delta.changed.length > 20) return loadAll();
+  var details = await Promise.all(delta.changed.map(function(id){ return api("/api/session/" + encodeURIComponent(id)); }));
+  var meta = await api("/api/meta");
+  if (meta.version !== delta.version || details.some(function(d){ return d.version !== delta.version; })) return loadAll();
+  var ids = delta.changed.concat(delta.removed);
+  var items = DATA.filter(function(s){ return !ids.includes(s.id); });
+  details.forEach(function(d){ items = items.concat(d.summaries); });
+  return Object.assign({}, meta, {sessions:sortedSessions(items), invalidIds:ids, details:details});
+}
+function listParams(query){
+  var p = new URLSearchParams({project:state.project || "", from:state.from, to:state.to, tool:state.tool, drafts:state.showDraft ? "1" : "0"});
+  if (query) p.set("q", state.q);
+  return p;
+}
+function viewBlocked(){
+  return dragging || pointerDown || hasMainSelection() || !!document.querySelector("dialog[open]");
+}
+function displayViews(bodyOnly){
+  if (viewBlocked()) { pendingView = true; return; }
+  pendingView = null;
+  var search = main.querySelector("input[type=search]");
+  if (bodyOnly && search && document.activeElement === search && !document.querySelector("dialog[open]") && !main.querySelector("tr.d") && !hasMainSelection() && !pointerDown && !dragging && !main.querySelector("table:hover, .item:hover")) {
+    var box = main.querySelector("#results");
+    if (box) { var sx = window.scrollX, sy = window.scrollY; renderBody(box); window.scrollTo(sx, sy); }
+    return;
+  }
+  render(true);
+}
+function ensureViews(){
+  if (searchTimer) return;
+  var key = listParams(true).toString() + "|" + dataVersion;
+  var ck = listParams(false).toString() + "|" + dataVersion;
+  if (ck !== countsKey && ck !== countsRequest) {
+    countsRequest = ck;
+    var cp = listParams(false); cp.set("limit", "1");
+    Promise.all([api("/api/docs?" + cp), api("/api/links?" + cp)]).then(function(r){
+      if (ck !== listParams(false).toString() + "|" + dataVersion) return;
+      if (r[0].version !== r[1].version) return;
+      counts = {docs:r[0].total, links:r[1].total}; countsKey = ck; displayViews();
+    }).catch(function(){}).finally(function(){ if (countsRequest === ck) countsRequest = ""; });
+  }
+  if (key !== viewKey) {
+    viewKey = key; viewSeq++;
+    Object.keys(views).forEach(function(k){ views[k].dirty = true; });
+  }
+  var kind = state.tab === "over" ? "overview" : state.tab === "docs" ? "docs" : "links";
+  requestView(kind, false);
+  if (state.tab === "docs" && state.oldOpen) requestView("old", false);
+}
+function requestView(kind, more){
+  var v = views[kind] || (views[kind] = {items:[], total:0, old_total:0, dirty:true});
+  if ((v.busy && v.busy.seq === viewSeq) || (!more && !v.dirty)) return;
+  var seq = viewSeq, key = viewKey, p = listParams(true);
+  var cursor = more && !v.dirty ? v.next_cursor : null;
+  if (more && cursor === null && !v.dirty) return;
+  p.set("limit", kind === "overview" ? "20" : "50");
+  if (kind !== "links") p.set("old", kind === "old" ? "1" : "0");
+  if (cursor !== null) p.set("cursor", cursor);
+  var ticket = {seq:seq};
+  v.busy = ticket;
+  api((kind === "links" ? "/api/links?" : "/api/docs?") + p).then(function(r){
+    if (seq !== viewSeq || key !== viewKey) return;
+    if (cursor !== null && v.version !== r.version) { v.dirty = true; v.busy = null; requestView(kind, false); return; }
+    var seen = new Set();
+    v.items = (cursor === null ? r.items : v.items.concat(r.items)).filter(function(f){ var id = f.path || f.url; if (seen.has(id)) return false; seen.add(id); return true; });
+    v.total = r.total; v.old_total = r.old_total || 0; v.next_cursor = r.next_cursor; v.version = r.version; v.dirty = false; v.error = false;
+    displayViews(true);
+  }).catch(function(){ if (seq === viewSeq) { v.error = true; displayViews(); } }).finally(function(){ if (v.busy === ticket) v.busy = null; });
+}
+function moreButton(kind){
+  var v = views[kind];
+  if (!v || (!v.error && !v.next_cursor)) return null;
+  return el("button", {text:v.error ? "Thử lại" : "Tải thêm", on:function(){ requestView(kind, !v.error || !v.dirty); }});
+}
 var dataVersion = 0, pendingData = null, dragging = false, POLL_MS = window.HUB_POLL_MS || 5000;
 var stale = false, loadSeq = 0, syncTimer = null, ticking = false, syncStopped = false, toastKind = null, hubDismissed = false, pointerDown = false, kbdNav = false, focusBeforeToast = null;
 var STALE_MSG = "Hub không làm mới được dữ liệu, đang hiện bản cũ.";
@@ -77,6 +170,7 @@ var params = new URLSearchParams(location.search);
 state.from = params.get("from") || ""; state.to = params.get("to") || "";
 if (state.from || state.to) state.range = "custom";
 async function api(path, body, timeoutMs){
+  if (timeoutMs === undefined && body === undefined) timeoutMs = 10000;
   var opts = {headers:{"X-Hub-Token":TOKEN}}, timer = null;
   if (body !== undefined) { opts.method = "POST"; opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   if (timeoutMs) {
@@ -105,12 +199,13 @@ document.addEventListener("pointerdown", function(e){
   kbdNav = false;
   if (e.button === 0) pointerDown = true;
 }, true);
-function clearPointer(){ pointerDown = false; }
+function clearPointer(){ pointerDown = false; setTimeout(maybeFlush, 0); }
 window.addEventListener("pointerup", clearPointer);
 window.addEventListener("pointercancel", clearPointer);
 window.addEventListener("contextmenu", clearPointer);
-window.addEventListener("pointermove", function(e){ if (e.buttons === 0) pointerDown = false; });
+window.addEventListener("pointermove", function(e){ if (e.buttons === 0 && pointerDown) clearPointer(); });
 window.addEventListener("blur", clearPointer);
+document.addEventListener("selectionchange", maybeFlush);
 function describeFocus(ae){
   if (!ae || ae === document.body || ae === main || ae === nav) return null;
   var info = {node:ae};
@@ -231,19 +326,35 @@ function setStale(next){
   updateNote();
 }
 function applyData(data){
+  // Any applied snapshot invalidates reads started against the previous one.
+  loadSeq++;
+  cacheEpoch++;
+  sessionRequests.clear();
+  sessionCache.forEach(function(d,id){ previousSessions.set(id,d); });
+  if (data.clearCache) sessionCache.clear();
+  (data.invalidIds || []).forEach(function(id){ sessionCache.delete(id); });
+  (data.details || []).forEach(function(d){ sessionCache.set(d.id, d); });
+  pinnedFiles = data.pinned || [];
+  previousSessions.forEach(function(d,id){ if (!data.sessions.some(function(s){ return s.id === id; })) previousSessions.delete(id); });
   DATA = data.sessions; projects = data.projects; folders = data.folders || []; pins = data.pins; pending = data.pending; warnings = data.warnings;
   if (data.version !== undefined) dataVersion = data.version;
   if (!projects.includes(state.project)) state.project = projects[0] || null;
   if (state.open !== null && !sessions(state.project).some(function(s){ return s.id === state.open; })) state.open = null;
   render(true);
+  document.querySelectorAll("dialog.viewer[open]").forEach(function(d){ if (d.refreshDrawer) d.refreshDrawer(); });
 }
 function flushPending(e){
-  if (!pendingData) return;
+  if (!pendingData && !pendingView) return;
   var data = pendingData, fromKeyboard = !!(e && e.type === "click" && e.detail === 0), savedFocus = focusBeforeToast;
   pendingData = null;
   hubDismissed = false;
   hideToast("hub");
-  applyData(data);
+  pendingView = null;
+  if (data) applyData(data);
+  else {
+    render(true);
+    document.querySelectorAll("dialog.viewer[open]").forEach(function(d){ if (d.refreshDrawer) d.refreshDrawer(); });
+  }
   if (fromKeyboard && !restoreFocus(savedFocus)) {
     var fallback = document.querySelector("dialog[open]") || main;
     if (!fallback.hasAttribute("tabindex")) {
@@ -255,6 +366,7 @@ function flushPending(e){
 }
 function maybeFlush(){
   if (pendingData && !isReading()) flushPending();
+  else if (pendingView && !viewBlocked()) displayViews();
 }
 function stopSync(){
   syncStopped = true;
@@ -269,7 +381,7 @@ async function syncTick(){
     var v = await api("/api/version", undefined, 10000);
     setStale(!!v.stale);
     if (v.version != dataVersion && (!pendingData || v.version != pendingData.version)) {
-      var data = await api("/api/data", undefined, 10000);
+      var data = await changedData();
       if (seq !== loadSeq) return;
       if (isReading()) {
         pendingData = data;
@@ -281,6 +393,7 @@ async function syncTick(){
         applyData(data);
       }
     }
+    ensureViews();
     maybeFlush();
   } catch (err) {
     if (err && err.status === 403) {
@@ -303,14 +416,18 @@ async function load(){
   var seq = ++loadSeq;
   if (!DATA.length) main.textContent = "Đang đọc log…";
   try {
-    var data = await api("/api/data");
+    var data = await loadAll();
+    if (state.open && data.sessions.some(function(s){ return s.id === state.open; })) {
+      var detail = await api("/api/session/" + encodeURIComponent(state.open));
+      if (detail.version === data.version) data.details = [detail];
+    }
     if (seq !== loadSeq) return;
-    pendingData = null;
+    pendingData = null; pendingView = null;
     hubDismissed = false;
     hideToast("hub");
     applyData(data);
   } catch (error) {
-    main.textContent = "";
+    if (!DATA.length) main.textContent = "";
     main.append(el("p", {text:"Không đọc được dữ liệu: " + error.message}), el("button", {text:"Thử lại", on:load}));
   }
 }
@@ -322,18 +439,26 @@ async function change(path, body){
     return null;
   }
 }
-function getSessionFiles(s){ return Promise.resolve(s.files || []); }
-function getSessionUrls(s){ return Promise.resolve(s.urls || []); }
-function projectFiles(filtered){
-  return collect(DATA.filter(function(s){ return !filtered || visible(s); }), "files", "path", state.project);
+function sessionDetail(s){
+  if (sessionCache.has(s.id)) return Promise.resolve(sessionCache.get(s.id));
+  if (sessionRequests.has(s.id)) return sessionRequests.get(s.id);
+  var epoch = cacheEpoch;
+  var req = api("/api/session/" + encodeURIComponent(s.id)).then(function(d){
+    if (epoch !== cacheEpoch) return sessionDetail(s);
+    sessionCache.set(s.id, d); return d;
+  }).finally(function(){ if (sessionRequests.get(s.id) === req) sessionRequests.delete(s.id); });
+  sessionRequests.set(s.id, req); return req;
 }
-function projectLinks(){ return collect(sessions(state.project), "urls", "url"); }
+function getSessionFiles(s){ return sessionDetail(s).then(function(d){ return d.files; }); }
+function getSessionUrls(s){ return sessionDetail(s).then(function(d){ return d.urls; }); }
+function projectFiles(){ return (views[state.tab === "over" ? "overview" : "docs"] || {items:[]}).items; }
+function projectLinks(){ return (views.links || {items:[]}).items; }
 function visible(s){ return inRange(s.start, s.end) && (!state.tool || s.tool === state.tool); }
 function sessions(p){ return DATA.filter(function(s){ return s.project === p && visible(s); }); }
 function collect(list, key, id, project, ignoreRange){
   var seen = {}, out = [];
   list.forEach(function(s){
-    (s[key] || []).forEach(function(x){
+    ((sessionCache.get(s.id) || {})[key] || []).forEach(function(x){
       if (!seen[x[id]] && (!project || x.project === project) && (key !== "files" || state.showDraft || !x.draft) && (ignoreRange || !x.at || !project || inRange(x.at, x.at))) {
         seen[x[id]] = 1; out.push(Object.assign({}, x, {session:s.title, session_id:s.id}));
       }
@@ -380,7 +505,7 @@ function urlButton(f){
 }
 function pinnedCard(){
   var paths = pins.filter(function(p){ return p.project === state.project; }).map(function(p){ return p.path; });
-  var mine = collect(DATA, "files", "path", state.project, true).filter(function(f){ return paths.includes(f.path); });
+  var mine = pinnedFiles.filter(function(f){ return f.project === state.project && paths.includes(f.path) && (state.showDraft || !f.draft); });
   var card = el("section", {class:"card pins"}, el("div", {class:"head"}, el("h2", {text:"Đã ghim"}), el("span", {class:"sub", text:mine.length ? mine.length + " tài liệu" : ""})));
   mine.forEach(function(p){ card.append(fileItem(p)); });
   if (!mine.length) card.append(el("div", {class:"hint", text:"Bấm hình ghim ở một tài liệu để giữ nó ở đây."}));
@@ -406,25 +531,34 @@ function buildDrawer(project, currentPath, sessionId){
   if (!list.some(function(s){ return s.id === sessionId; })) list = all;
   list = list.slice().sort(function(a,b){ return b.end.localeCompare(a.end); });
   list.forEach(function(s){
-    var files = (s.files || []).filter(function(f){ return state.showDraft || !f.draft; });
-    if (!files.length) return;
+    var count = state.showDraft ? s.n_files : s.n_files - s.n_drafts;
+    if (!count) return;
     var block = el("details", {"data-session":s.id}, el("summary", {},
-      el("span", {text:s.title}), el("span", {class:"sub", text:when(s.end) + " · " + files.length + " file"})));
+      el("span", {text:s.title}), el("span", {class:"sub", text:when(s.end) + " · " + count + " file"})));
     var loaded = false;
     function populate(){
       if (loaded || !block.open) return;
       loaded = true;
-      getSessionFiles(s).then(function(fs){
+      var cached = sessionCache.get(s.id) || previousSessions.get(s.id);
+      var freshCache = sessionCache.has(s.id);
+      function showFiles(fs){
+        block.querySelectorAll("p, button").forEach(function(n){ n.remove(); });
         fs.filter(function(f){ return state.showDraft || !f.draft; }).forEach(function(f){
           block.append(el("button", {text:base(f.path), title:f.short || f.path, "data-path":f.path,
             "aria-current":String(drawer.currentPath === f.path && drawer.sessionId === s.id),
             on:function(){ switchDoc(f, s.id); }}));
         });
+      }
+      if (cached) showFiles(cached.files);
+      getSessionFiles(s).then(function(fs){
+        if (!drawer.isConnected) return;
+        if (cached && !freshCache) { displayViews(); return; }
+        if (!cached) showFiles(fs);
         if (drawer.focusCurrent) {
-          var current = drawer.querySelector('button[aria-current="true"]');
+          var current = drawer.focusPath ? Array.from(drawer.querySelectorAll("button[data-path]")).find(function(b){ return b.dataset.path === drawer.focusPath && b.closest("details").dataset.session === drawer.focusSession; }) : drawer.querySelector('button[aria-current="true"]');
           if (current) { current.focus({preventScroll:true}); drawer.focusCurrent = false; }
         }
-      }).catch(function(){ block.append(el("p", {class:"sub", text:"Không đọc được danh sách file"})); });
+      }).catch(function(){ loaded = false; block.append(el("button", {text:"Thử lại", on:populate})); });
     }
     block.addEventListener("toggle", populate);
     if (s.id === sessionId) { block.open = true; populate(); }
@@ -437,8 +571,9 @@ function switchDoc(f, sessionId){
   if (dlg && dlg.switchDoc) dlg.switchDoc(f, sessionId);
 }
 function openViewer(f, sessionId){
-  var owner = DATA.find(function(s){ return s.id === (sessionId || f.session_id); });
-  if (!owner) owner = DATA.filter(function(s){ return (s.files || []).some(function(x){ return x.path === f.path; }); })
+  var owners = DATA.filter(function(s){ return s.id === (sessionId || f.session_id); });
+  var owner = owners.find(function(s){ return s.project === state.project; }) || owners.find(function(s){ return s.project === f.project; }) || owners[0];
+  if (!owner) owner = DATA.filter(function(s){ return ((sessionCache.get(s.id) || {}).files || []).some(function(x){ return x.path === f.path; }); })
     .sort(function(a,b){ return b.end.localeCompare(a.end); })[0];
   sessionId = owner ? owner.id : null;
   var project = owner ? owner.project : state.project;
@@ -466,10 +601,11 @@ function openViewer(f, sessionId){
     drawer.hidden = true;
     drawerButton.setAttribute("aria-expanded", "false");
   }
-  [body.querySelector(".vedge"), drawer].forEach(function(edge){
+  function wireDrawer(edge){
     edge.addEventListener("mouseenter", function(){ openDrawer(false); });
     edge.addEventListener("mouseleave", function(){ drawerTimer = setTimeout(function(){ closeDrawer(false); }, 300); });
-  });
+  }
+  wireDrawer(body.querySelector(".vedge")); wireDrawer(drawer);
   var close = el("button", {text:"Đóng", on:function(){ dlg.close(); }});
   var dlg = el("dialog", {class:"viewer", "aria-label":name},
     el("div", {class:"vhead"}, el("div", {}, el("h2", {class:"clip", text:name}), el("div", {class:"sub clip", text:f.short})),
@@ -477,6 +613,22 @@ function openViewer(f, sessionId){
       el("button", {class:"venter", text:"Toàn màn hình", on:enterFs}),
       el("button", {class:"vexit", text:"X", "aria-label":"Thoát toàn màn hình", on:exitFs}), close),
     body);
+  dlg.refreshDrawer = function(){
+    var hidden = drawer.hidden, focused = drawer.contains(document.activeElement), top = drawer.scrollTop;
+    var active = document.activeElement;
+    var opened = Array.from(drawer.querySelectorAll("details[open]")).map(function(d){ return d.dataset.session; });
+    var next = buildDrawer(project, f.path, sessionId);
+    next.hidden = hidden;
+    next.focusPath = focused && active.dataset.path;
+    next.focusCurrent = focused && !!next.focusPath;
+    next.focusSession = focused && active.closest("details") ? active.closest("details").dataset.session : null;
+    next.querySelectorAll("details").forEach(function(d){ d.open = opened.includes(d.dataset.session); });
+    drawer.replaceWith(next); drawer = next; wireDrawer(drawer); drawer.scrollTop = top;
+    if (focused && !next.focusPath) {
+      var summary = Array.from(drawer.querySelectorAll("details")).find(function(d){ return d.dataset.session === next.focusSession; });
+      (summary ? summary.querySelector("summary") : drawerButton).focus({preventScroll:true});
+    }
+  };
   var timer, onMessage, stampTimer, viewSeq = 0, loadedStamp = null, stampBusy = false, loading = false;
   dlg.prepend(el("div", {class:"vtop", "aria-hidden":"true"}));
   var fsLeftAt = -Infinity;
@@ -646,7 +798,7 @@ function sessionTable(list){
   function rowFor(s, i){
     var first = el("td", {}, el("div", {class:"clip", text:s.title}),
       el("div", {class:"sub"}, document.createTextNode(when(s.end) + (s.model ? " · " + s.model : "")), el("span", {class:"badge", text:s.tool}), i === 0 && !state.q ? el("span", {class:"tag", text:"Mới nhất"}) : null));
-    var nFiles = (s.files || []).filter(function(f){ return state.showDraft || !f.draft; }).length;
+    var nFiles = state.showDraft ? s.n_files : s.n_files - s.n_drafts;
     var row = el("tr", {class:"s", tabindex:"0", "data-id":s.id, "aria-expanded":String(state.open === s.id)}, first,
       el("td", {class:"mono", text:s.minutes ? dur(s.minutes) : "·"}), el("td", {class:"mono", text:s.tokens ? tok(s.tokens) : "·"}),
       el("td", {class:"mono", text:s.turns ? String(s.turns) : "·"}), el("td", {class:"mono", text:nFiles ? String(nFiles) : "·"}));
@@ -660,10 +812,14 @@ function sessionTable(list){
       box.append(foot);
       var detail = el("tr", {class:"d"}, box);
       body.append(detail);
+      var cached = sessionCache.get(s.id) || previousSessions.get(s.id);
+      if (cached && cached.files.length) box.insertBefore(docList(cached.files, s.id), foot);
+      var freshCache = sessionCache.has(s.id);
       getSessionFiles(s).then(function(fs){
         if (!detail.isConnected || state.open !== s.id) return;
+        if (cached) { if (!freshCache) displayViews(); return; }
         if (fs && fs.length) box.insertBefore(docList(fs, s.id), foot);
-      });
+      }).catch(function(){ if (detail.isConnected) box.insertBefore(el("button", {text:"Thử lại", on:function(){ render(true); }}), foot); });
     }
   }
   list.forEach(rowFor);
@@ -695,33 +851,36 @@ function section(title, count, nodes){
 function renderBody(box){
   var all = sessions(state.project);
   var list = all.filter(function(s){ return match(s.title, s.last); });
-  var files = projectFiles(true).filter(function(f){ return match(f.short, f.session); });
-  var fresh = files.filter(function(f){ return !f.old; }), old = files.filter(function(f){ return f.old; });
-  var links = projectLinks().filter(function(u){ return match(u.url, u.session); });
+  var files = projectFiles(true);
+  var fresh = files, old = (views.old || {items:[]}).items;
+  var current = views[state.tab === "over" ? "overview" : "docs"] || {total:0, old_total:0};
+  var links = projectLinks();
   box.textContent = "";
   if (state.tab === "over") {
     var left = el("section", {class:"card"}, el("div", {class:"head"}, el("h2", {text:"Phiên làm việc"}), el("span", {class:"sub", text:"Bấm vào phiên để xem chi tiết"})),
       list.length ? sessionTable(list.slice(0, state.limit)) : el("div", {class:"empty", text:"Không có phiên nào khớp."}));
     if (list.length > state.limit) left.append(el("div", {class:"item"}, el("button", {text:"Xem thêm (còn " + (list.length - state.limit) + " phiên)", on:function(){ state.limit += 50; render(); }})));
-    var more = el("button", {text:"Xem tất cả " + fresh.length + " tài liệu", on:function(){ state.tab = "docs"; render(); }});
+    var more = el("button", {text:"Xem tất cả " + current.total + " tài liệu", on:function(){ state.tab = "docs"; render(); }});
     var unpinned = fresh.filter(function(f){ return !pinned(f.path); });
-    var right = el("div", {class:"side"}, pinnedCard(), section("Tài liệu mới nhất", "", unpinned.slice(0,6).map(function(f){ return fileItem(f); }).concat(fresh.length > 6 ? [el("div", {class:"item"}, more)] : [])), heatmap(all));
+    var right = el("div", {class:"side"}, pinnedCard(), section("Tài liệu mới nhất", "", unpinned.map(function(f){ return fileItem(f); }).concat(current.total > 0 ? [el("div", {class:"item"}, more)] : [])), heatmap(all));
     box.append(el("div", {class:"grid"}, left, right));
   } else if (state.tab === "docs") {
     var mark = function(f){ return fileItem(f, true); };
     var rest = fresh.filter(function(f){ return !pinned(f.path); });
-    var s = section("Mới nhất", rest.length + " file", rest.map(mark));
-    if (old.length) {
-      var d = el("details", {}, el("summary", {text:"Cũ (" + old.length + " file)"}));
+    var s = section("Mới nhất", current.total + " file", rest.map(mark));
+    if (moreButton("docs")) s.append(moreButton("docs"));
+    if (current.old_total) {
+      var d = el("details", {}, el("summary", {text:"Cũ (" + current.old_total + " file)"}));
       d.open = state.oldOpen;
-      d.ontoggle = function(){ state.oldOpen = d.open; };
+      d.ontoggle = function(){ state.oldOpen = d.open; if (d.open) requestView("old", false); };
       old.forEach(function(f){ d.append(mark(f)); });
+      if (moreButton("old")) d.append(moreButton("old"));
       s.append(d);
     }
     var draft = el("input", {type:"checkbox"}); draft.checked = state.showDraft;
     draft.onchange = function(){ state.showDraft = draft.checked; render(); };
     box.append(el("label", {class:"draft-toggle"}, draft, document.createTextNode(" Hiện cả file nháp")), pinnedCard(), s);
-  } else box.append(section("Link", links.length + " link", links.map(linkItem)));
+  } else { var sectionLinks = section("Link", (views.links || {total:0}).total + " link", links.map(linkItem)); if (moreButton("links")) sectionLinks.append(moreButton("links")); box.append(sectionLinks); }
 }
 function dateInput(label, key){
   var i = el("input", {type:"date", "aria-label":label}); i.value = state[key];
@@ -969,6 +1128,7 @@ function renderNav(){
 }
 
 function render(preserve){
+  ensureViews();
   var sy = 0, sx = 0, nt = 0, nl = 0, focusInfo = null;
   if (preserve) {
     sy = window.scrollY; sx = window.scrollX; nt = nav.scrollTop; nl = nav.scrollLeft;
@@ -984,7 +1144,7 @@ function render(preserve){
   search.value = state.q;
   var regroup = el("button", {text:"Gom nhóm lại bằng agent", on:openRegroup});
   main.append(el("header", {}, el("div", {}, el("h1", {text:state.project}),
-    el("div", {class:"sub", text:all.length + " phiên · " + files.length + " tài liệu · " + links.length + " link"})),
+    el("div", {class:"sub", text:all.length + " phiên · " + counts.docs + " tài liệu · " + counts.links + " link"})),
     el("div", {class:"tools"}, search, regroup)));
   updateNote();
   main.append(filterBar());
@@ -994,11 +1154,15 @@ function render(preserve){
   main.append(el("section", {class:"card resume"}, el("div", {class:"sub", text:"Làm tiếp từ đây · phiên mới nhất · " + s.tool + " · " + when(s.end)}),
     el("div", {class:"title", text:s.title}), el("div", {class:"said", text:s.last ? "Bạn hỏi lần cuối: “" + s.last + "”" : ""}), acts)); }
   var tabs = el("div", {class:"tabs", role:"tablist"});
-  [["over","Tổng quan"],["docs","Tài liệu (" + files.length + ")"],["links","Link (" + links.length + ")"]].forEach(function(t){
+  [["over","Tổng quan"],["docs","Tài liệu (" + counts.docs + ")"],["links","Link (" + counts.links + ")"]].forEach(function(t){
     tabs.append(el("button", {role:"tab", "data-tab":t[0], "aria-selected":String(state.tab === t[0]), text:t[1], on:function(){ state.tab = t[0]; render(); }}));
   });
-  var box = el("div");
-  search.oninput = function(){ state.q = search.value; renderBody(box); };
+  var box = el("div", {id:"results"});
+  search.oninput = function(){
+    state.q = search.value; viewSeq++; viewKey = "";
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(function(){ searchTimer = null; ensureViews(); renderBody(box); }, 150);
+  };
   main.append(tabs, box);
   renderBody(box);
   if (preserve) {
