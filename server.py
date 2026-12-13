@@ -141,7 +141,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             if path == "/api/version":
-                self._send_json(200, {"version": self.server.sync.current_version()})
+                self._send_json(200, self.server.sync.version_status())
                 return
             if path == "/api/changes":
                 qs = parse_qs(urlsplit(self.path).query)

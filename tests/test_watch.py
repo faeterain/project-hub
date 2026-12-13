@@ -121,18 +121,18 @@ class SyncStateTests(unittest.TestCase):
             _append_user_turn(log, "2026-12-11T04:05:00Z", "Turn 3")
             sync._tick()
             self.assertEqual(calls, 1)
-            self.assertEqual(sync.current_version(), 1)
+            self.assertEqual(sync.current_version(), sync._start_version + 1)
 
             _append_user_turn(log, "2026-12-11T04:06:00Z", "Turn 4")
             self.clock.advance(1.0)
             sync._tick()
             self.assertEqual(calls, 1)
-            self.assertEqual(sync.current_version(), 1)
+            self.assertEqual(sync.current_version(), sync._start_version + 1)
 
             self.clock.advance(4.5)
             sync._tick()
             self.assertEqual(calls, 2)
-            self.assertEqual(sync.current_version(), 2)
+            self.assertEqual(sync.current_version(), sync._start_version + 2)
 
     def test_throttle_scales_with_build_time(self):
         calls = 0
@@ -180,7 +180,7 @@ class SyncStateTests(unittest.TestCase):
         sync = watch.SyncState(self.home, min_interval=5.0, clock=self.clock)
         with mock.patch.object(build, "build_data", counted):
             v1, _ = sync.current()
-            self.assertEqual((calls, v1), (1, 1))
+            self.assertEqual((calls, v1), (1, sync._start_version + 1))
 
             store.update(self.home, lambda st: st["projects"].append("SyncProj"))
             sync.invalidate()
@@ -188,15 +188,15 @@ class SyncStateTests(unittest.TestCase):
             self.assertEqual(calls, 1)
 
             v2 = sync.current_version()
-            self.assertEqual((calls, v2), (2, 2))
+            self.assertEqual((calls, v2), (2, sync._start_version + 2))
             v2_again, data = sync.current()
-            self.assertEqual((calls, v2_again), (2, 2))
+            self.assertEqual((calls, v2_again), (2, sync._start_version + 2))
             self.assertIn("SyncProj", data["projects"])
 
             store.update(self.home, lambda st: st["choices"].__setitem__("aaa", "SyncProj"))
             sync.invalidate()
             ch = sync.changed_since(v2)
-            self.assertEqual((calls, ch["version"], ch["changed"]), (3, 3, ["aaa"]))
+            self.assertEqual((calls, ch["version"], ch["changed"]), (3, sync._start_version + 3, ["aaa"]))
 
     def test_version_does_not_bump_when_data_unchanged(self):
         calls = 0
@@ -349,7 +349,7 @@ class SyncStateTests(unittest.TestCase):
             sync._tick()
 
         v, data = sync.current()
-        self.assertEqual(v, 1)
+        self.assertEqual(v, sync._start_version + 1)
         self.assertTrue(any("boom" in w for w in data["warnings"]))
 
     def test_tick_survives_signature_error(self):
@@ -369,7 +369,7 @@ class SyncStateTests(unittest.TestCase):
             sync._tick()
 
         v, data = sync.current()
-        self.assertEqual(v, 1)
+        self.assertEqual(v, sync._start_version + 1)
         self.assertTrue(any("sig failed" in w for w in data["warnings"]))
 
     def test_choice_change_applies_without_log_read(self):
@@ -499,7 +499,7 @@ class SyncStateTests(unittest.TestCase):
 
         same = sync.changed_since(v1)
         self.assertFalse(same["reset"])
-        older = sync.changed_since(0)
+        older = sync.changed_since(sync._start_version)
         self.assertFalse(older["reset"])
 
         future = sync.changed_since(v1 + 1)

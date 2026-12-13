@@ -44,7 +44,10 @@ def _visible(s: dict, frm: str, to: str, tool: str) -> bool:
 
 def _parse_offset(cursor: str) -> int:
     if isinstance(cursor, str) and cursor.isascii() and cursor.isdecimal():
-        return int(cursor)
+        try:
+            return int(cursor)
+        except ValueError:
+            return 0
     return 0
 
 

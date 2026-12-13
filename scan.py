@@ -81,6 +81,7 @@ def parse_claude_incremental(path: Path, home: Path) -> dict | None:
             if type(candidate) is not int or not 0 <= candidate <= st.st_size:
                 raise ValueError("invalid offset")
             if (type(saved["v"]) is not int or saved["v"] != LOG_STATE_VERSION
+                    or type(saved.get("cache_version")) is not int or saved["cache_version"] != CACHE_VERSION
                     or saved["path"] != str(path)
                     or type(saved["inode"]) is not int or saved["inode"] != st.st_ino
                     or type(saved["size"]) is not int or saved["size"] < candidate
@@ -106,7 +107,7 @@ def parse_claude_incremental(path: Path, home: Path) -> dict | None:
             offset += len(line)
         head, tail = _fingerprints(f, offset)
         saved = {
-            "v": LOG_STATE_VERSION, "path": str(path), "inode": st.st_ino,
+            "v": LOG_STATE_VERSION, "cache_version": CACHE_VERSION, "path": str(path), "inode": st.st_ino,
             "offset": offset, "head": head, "tail": tail,
             "size": st.st_size, "mtime_ns": st.st_mtime_ns, "state": log.to_state(),
         }
@@ -126,7 +127,7 @@ def parse_claude_incremental(path: Path, home: Path) -> dict | None:
     return log.result()
 
 
-def scan_claude(home: Path, cache: dict) -> list[dict]:
+def scan_claude(home: Path, cache: dict, warnings: list[str] | None = None) -> list[dict]:
     """Scan Claude Code session logs under home."""
     projects_dir = home / ".claude" / "projects"
     try:
@@ -168,6 +169,10 @@ def scan_claude(home: Path, cache: dict) -> list[dict]:
                 sess = parse_claude_incremental(path, home)
                 cache[key] = memo + [sess]
         except FileNotFoundError:
+            continue
+        except OSError as e:
+            if warnings is not None:
+                warnings.append(f"Claude: {path}: {e}")
             continue
         if sess is not None:
             sessions.append(sess)
@@ -280,9 +285,11 @@ def scan_agy(home: Path, warnings: list[str] | None = None) -> list[dict]:
 def scan_all(home: Path, cache_path: Path | None = None) -> tuple[list[dict], list[str]]:
     """Scan Claude, Codex and agy sources; return (sessions newest first, warnings)."""
     cache: dict = {}
+    original_cache = None
     if cache_path is not None and cache_path.exists():
         try:
             loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            original_cache = loaded.copy() if isinstance(loaded, dict) else None
             if isinstance(loaded, dict) and loaded.get("version") == CACHE_VERSION:
                 cache = loaded
         except (OSError, ValueError):
@@ -291,7 +298,7 @@ def scan_all(home: Path, cache_path: Path | None = None) -> tuple[list[dict], li
     sessions: list[dict] = []
     warnings: list[str] = []
     for label, fn in (
-        ("Claude", lambda: scan_claude(home, cache)),
+        ("Claude", lambda: scan_claude(home, cache, warnings)),
         ("Codex", lambda: scan_codex(home)),
         ("agy", lambda: scan_agy(home, warnings)),
     ):
@@ -302,6 +309,9 @@ def scan_all(home: Path, cache_path: Path | None = None) -> tuple[list[dict], li
 
     if cache_path is not None:
         cache["version"] = CACHE_VERSION
+        # Compare to the loaded value before any session entries were updated.
+        unchanged = cache == original_cache
+    if cache_path is not None and not unchanged:
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=cache_path.parent, prefix=".cache-", suffix=".tmp")

@@ -125,7 +125,8 @@ class SyncState:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
-        self._version = 0
+        self._start_version = time.time_ns() // 1_000_000
+        self._version = self._start_version
         self._data: dict | None = None
         self._by_id: dict[str, list[dict]] = {}
         self._session_version: dict[str, int] = {}
@@ -257,7 +258,7 @@ class SyncState:
         self._ensure_fresh()
         with self._state_lock:
             self._require_data_locked()
-            if version > self._version:
+            if version < self._start_version or version > self._version:
                 return {"version": self._version, "changed": [], "removed": [], "reset": True}
             return {
                 "version": self._version,
@@ -265,6 +266,12 @@ class SyncState:
                 "removed": sorted(sid for sid, v in self._removed.items() if v > version),
                 "reset": False,
             }
+
+    def version_status(self) -> dict:
+        self._ensure_fresh()
+        with self._state_lock:
+            self._require_data_locked()
+            return {"version": self._version, "stale": self._last_build_failed}
 
     def _tick(self) -> None:
         try:
