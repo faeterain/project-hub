@@ -7,16 +7,48 @@ import shutil
 import stat
 import subprocess
 import threading
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import apply
 import build
+import listing
 import preview
 import scan
 import store
 import watch
 
 _PAGE_PATH = Path(__file__).resolve().parent / "page.html"
+
+
+def _qs_first(qs: dict[str, list[str]], key: str, default: str = "") -> str:
+    vals = qs.get(key)
+    return vals[0] if vals else default
+
+
+def _session_detail(data: dict, sid: str, version: int) -> dict | None:
+    if not sid:
+        return None
+    matches = [s for s in data.get("sessions", []) if s.get("id") == sid]
+    if not matches:
+        return None
+    files_by_path: dict[str, dict] = {}
+    urls_by_url: dict[str, dict] = {}
+    for s in matches:
+        for f in s.get("files") or ():
+            p = f.get("path", "")
+            if p not in files_by_path or (f.get("at") or "") > (files_by_path[p].get("at") or ""):
+                files_by_path[p] = f
+        for u in s.get("urls") or ():
+            url = u.get("url", "")
+            if url not in urls_by_url or (u.get("at") or "") > (urls_by_url[url].get("at") or ""):
+                urls_by_url[url] = u
+    return {
+        "version": version,
+        "id": sid,
+        "files": list(files_by_path.values()),
+        "urls": list(urls_by_url.values()),
+        "summaries": [listing.session_summary(s) for s in matches],
+    }
 
 
 class _HubServer(ThreadingHTTPServer):
@@ -125,6 +157,58 @@ class _Handler(BaseHTTPRequestHandler):
                 with self.server.data_lock:
                     self.server.last_data = payload
                 self._send_json(200, payload)
+                return
+            if path == "/api/sessions":
+                qs = parse_qs(urlsplit(self.path).query)
+                version, data = self.server.sync.current()
+                res = listing.list_sessions(
+                    data,
+                    _qs_first(qs, "project") or None,
+                    limit=_qs_first(qs, "limit", "50"),
+                    cursor=_qs_first(qs, "cursor"),
+                )
+                self._send_json(200, {**res, "version": version})
+                return
+            if path.startswith("/api/session/"):
+                sid = unquote(path[len("/api/session/"):])
+                version, data = self.server.sync.current()
+                detail = _session_detail(data, sid, version)
+                if detail is None:
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                self._send_json(200, detail)
+                return
+            if path == "/api/docs":
+                qs = parse_qs(urlsplit(self.path).query)
+                version, data = self.server.sync.current()
+                res = listing.list_files(
+                    data,
+                    _qs_first(qs, "project") or None,
+                    drafts=_qs_first(qs, "drafts").lower() in ("1", "true", "yes"),
+                    frm=_qs_first(qs, "from"),
+                    to=_qs_first(qs, "to"),
+                    tool=_qs_first(qs, "tool"),
+                    q=_qs_first(qs, "q"),
+                    old=_qs_first(qs, "old"),
+                    limit=_qs_first(qs, "limit", "50"),
+                    cursor=_qs_first(qs, "cursor"),
+                )
+                self._send_json(200, {**res, "version": version})
+                return
+            if path == "/api/links":
+                qs = parse_qs(urlsplit(self.path).query)
+                version, data = self.server.sync.current()
+                res = listing.list_urls(
+                    data,
+                    _qs_first(qs, "project") or None,
+                    frm=_qs_first(qs, "from"),
+                    to=_qs_first(qs, "to"),
+                    tool=_qs_first(qs, "tool"),
+                    q=_qs_first(qs, "q"),
+                    limit=_qs_first(qs, "limit", "50"),
+                    cursor=_qs_first(qs, "cursor"),
+                )
+                self._send_json(200, {**res, "version": version})
                 return
         except watch.SyncUnavailableError as e:
             self._send_json(503, {"error": str(e)})

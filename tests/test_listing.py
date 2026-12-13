@@ -145,6 +145,7 @@ class ListingTests(unittest.TestCase):
         self.assertNotIn("files", summary)
         self.assertNotIn("urls", summary)
         self.assertEqual(summary["n_files"], 3)
+        self.assertEqual(summary["n_drafts"], 1)
         self.assertEqual(summary["n_urls"], 2)
         self.assertEqual(
             set(summary),
@@ -165,9 +166,11 @@ class ListingTests(unittest.TestCase):
                 "brief_tokens",
                 "full_tokens",
                 "n_files",
+                "n_drafts",
                 "n_urls",
             },
         )
+        self.assertEqual(listing.session_summary(data["sessions"][1])["n_drafts"], 0)
 
     def test_sessions_paginate_without_gaps_or_repeats(self):
         data = _sample_data()
@@ -451,6 +454,61 @@ class ListingTests(unittest.TestCase):
 
         both_files = listing.list_files(data, "P", frm="2026-12-10", to="2026-12-11")
         self.assertEqual([f["path"] for f in both_files["items"]], ["/ee.md"])
+
+    def test_files_and_urls_carry_kept_session_id(self):
+        data = _sample_data()
+        files = listing.list_files(data, "C-CodeX")
+        self.assertEqual(
+            [(f["path"], f["session_id"]) for f in files["items"]],
+            [
+                ("/Users/demo/Work/CCodex/newer_note.md", "s3"),
+                ("/Users/demo/Work/CCodex/shared.md", "s1"),
+                ("/Users/demo/Work/CCodex/early.md", "s1"),
+                ("/Users/demo/Work/CCodex/old_note.md", "s3"),
+            ],
+        )
+        urls = listing.list_urls(data, "C-CodeX")
+        self.assertEqual(
+            [(u["url"], u["session_id"]) for u in urls["items"]],
+            [
+                ("https://example.com/shared", "s1"),
+                ("https://example.com/a", "s1"),
+                ("https://example.com/gamma", "s3"),
+            ],
+        )
+
+    def test_files_old_filter_and_old_total(self):
+        data = _sample_data()
+        all_res = listing.list_files(data, "C-CodeX")
+        self.assertEqual(all_res["total"], 4)
+        self.assertEqual(all_res["old_total"], 1)
+
+        cur_res = listing.list_files(data, "C-CodeX", old="0")
+        self.assertEqual(cur_res["total"], 3)
+        self.assertEqual(cur_res["old_total"], 1)
+        self.assertEqual(
+            [f["path"] for f in cur_res["items"]],
+            [
+                "/Users/demo/Work/CCodex/newer_note.md",
+                "/Users/demo/Work/CCodex/shared.md",
+                "/Users/demo/Work/CCodex/early.md",
+            ],
+        )
+
+        old_res = listing.list_files(data, "C-CodeX", old="1")
+        self.assertEqual(old_res["total"], 1)
+        self.assertEqual(old_res["old_total"], 1)
+        self.assertEqual([f["path"] for f in old_res["items"]], ["/Users/demo/Work/CCodex/old_note.md"])
+
+        other_res = listing.list_files(data, "C-CodeX", old="bogus")
+        self.assertEqual(other_res["total"], 4)
+        self.assertEqual(other_res["old_total"], 1)
+
+        q_old = listing.list_files(data, "C-CodeX", q="old_note", old="0")
+        self.assertEqual((q_old["items"], q_old["total"], q_old["old_total"]), ([], 0, 1))
+
+        q_cur = listing.list_files(data, "C-CodeX", q="newer_note", old="0")
+        self.assertEqual((len(q_cur["items"]), q_cur["total"], q_cur["old_total"]), (1, 1, 0))
 
 
 if __name__ == "__main__":

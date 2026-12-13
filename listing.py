@@ -72,20 +72,19 @@ def _collect(
     *,
     q: str,
     q_fields: tuple[str, ...],
-    limit: int,
-    cursor: str,
     accept,
-) -> dict:
+) -> list[dict]:
     seen: set[str] = set()
     deduped: list[dict] = []
     for s in sessions:
         title = s.get("title", "")
+        sid = s.get("id", "")
         for item in s.get(key) or ():
             ident = item.get(id_key, "")
             if ident in seen or not accept(s, item):
                 continue
             seen.add(ident)
-            deduped.append({**item, "session": title})
+            deduped.append({**item, "session": title, "session_id": sid})
 
     # Dedupe during traversal before sorting to match page.html collect()
     deduped.sort(key=lambda x: x.get("at", ""), reverse=True)
@@ -98,13 +97,15 @@ def _collect(
             if ql in " ".join(item.get(f) or "" for f in q_fields).lower()
         ]
 
-    return _paginate(deduped, limit, cursor)
+    return deduped
 
 
 def session_summary(s: dict) -> dict:
-    """Return session metadata with file and URL counts instead of full lists."""
+    """Return session metadata with file, draft, and URL counts instead of full lists."""
     out = {k: s.get(k, default) for k, default in _SUMMARY_DEFAULTS.items()}
-    out["n_files"] = len(s.get("files") or ())
+    files = s.get("files") or ()
+    out["n_files"] = len(files)
+    out["n_drafts"] = sum(1 for f in files if f.get("draft"))
     out["n_urls"] = len(s.get("urls") or ())
     return out
 
@@ -134,6 +135,7 @@ def list_files(
     to: str = "",
     tool: str = "",
     q: str = "",
+    old: str = "",
     limit: int = 50,
     cursor: str = "",
 ) -> dict:
@@ -149,16 +151,22 @@ def list_files(
             return False
         return True
 
-    return _collect(
+    items = _collect(
         sessions,
         "files",
         "path",
         q=q,
         q_fields=("short", "session"),
-        limit=limit,
-        cursor=cursor,
         accept=accept,
     )
+    old_total = sum(1 for item in items if item.get("old"))
+    if old == "0":
+        items = [item for item in items if not item.get("old")]
+    elif old == "1":
+        items = [item for item in items if item.get("old")]
+    res = _paginate(items, limit, cursor)
+    res["old_total"] = old_total
+    return res
 
 
 def list_urls(
@@ -178,13 +186,12 @@ def list_urls(
         for s in data.get("sessions") or ()
         if (not project or s.get("project") == project) and _visible(s, frm, to, tool)
     ]
-    return _collect(
+    items = _collect(
         sessions,
         "urls",
         "url",
         q=q,
         q_fields=("url", "session"),
-        limit=limit,
-        cursor=cursor,
         accept=lambda _s, _u: True,
     )
+    return _paginate(items, limit, cursor)

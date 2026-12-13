@@ -170,7 +170,15 @@ class ServerTests(unittest.TestCase):
 
     def test_failing_first_build_returns_503(self):
         with mock.patch.object(build, "build_data", side_effect=RuntimeError("db broken")):
-            for path in ("/api/data", "/api/version", "/api/changes?since=0"):
+            for path in (
+                "/api/data",
+                "/api/version",
+                "/api/changes?since=0",
+                "/api/sessions",
+                "/api/session/aaa",
+                "/api/docs",
+                "/api/links",
+            ):
                 status, body = self.get(path)
                 self.assertEqual(status, 503, path)
                 self.assertIn("error", body, path)
@@ -217,6 +225,158 @@ class ServerTests(unittest.TestCase):
             rc = hub._cmd_serve(self.home, 18765)
         self.assertEqual(rc, 0)
         self.assertEqual(events, ["start", "serve", "stop", "close"])
+
+    def test_listing_requires_token_and_valid_host(self):
+        for path in ("/api/sessions", "/api/session/aaa", "/api/docs", "/api/links"):
+            self.assertEqual(self.get(path, token=None)[0], 403, path)
+            self.assertEqual(self.get(path, host="evil.test")[0], 403, path)
+
+    def test_sessions_endpoint_pages(self):
+        ver = self.get("/api/version")[1]["version"]
+        seen = []
+        cursor = ""
+        while True:
+            path = f"/api/sessions?limit=2&cursor={cursor}" if cursor else "/api/sessions?limit=2"
+            status, body = self.get(path)
+            self.assertEqual(status, 200)
+            self.assertEqual(body["version"], ver)
+            for item in body["items"]:
+                self.assertNotIn("files", item)
+                self.assertNotIn("urls", item)
+                self.assertIn("n_files", item)
+                self.assertIn("n_drafts", item)
+                self.assertIn("n_urls", item)
+            seen.extend(item["id"] for item in body["items"])
+            cursor = body["next_cursor"]
+            if cursor is None:
+                break
+
+        status, full = self.get("/api/sessions?limit=200")
+        self.assertEqual(status, 200)
+        self.assertEqual(seen, [s["id"] for s in full["items"]])
+        self.assertEqual(len(seen), full["total"])
+
+        status, proj = self.get("/api/sessions?project=C-CodeX")
+        self.assertEqual(status, 200)
+        self.assertTrue(proj["items"])
+        self.assertTrue(all(s["project"] == "C-CodeX" for s in proj["items"]))
+
+    def test_session_detail_and_404(self):
+        ver = self.get("/api/version")[1]["version"]
+        status, body = self.get("/api/session/aaa")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(body), {"version", "id", "files", "urls", "summaries"})
+        self.assertEqual(body["version"], ver)
+        self.assertEqual(body["id"], "aaa")
+        self.assertEqual(len(body["summaries"]), 1)
+        self.assertEqual(body["summaries"][0]["id"], "aaa")
+        self.assertTrue(any(f["path"].endswith("plan.md") for f in body["files"]))
+        self.assertTrue(any(u["url"] == "https://github.com/obra/superpowers" for u in body["urls"]))
+
+        for bad_path in ("/api/session/unknown-id", "/api/session/", "/api/session/..%2F..%2Fetc%2Fpasswd"):
+            st, err = self.get(bad_path)
+            self.assertEqual(st, 404, bad_path)
+            self.assertEqual(err, {"error": "Not found"}, bad_path)
+
+        dup_data = {
+            "projects": ["P1", "P2"],
+            "sessions": [
+                {
+                    "id": "dup-id",
+                    "tool": "Claude",
+                    "title": "Copy 1",
+                    "project": "P1",
+                    "files": [
+                        {"path": "/a.md", "short": "~/a.md", "at": "2026-12-10T01:00:00+00:00", "project": "P1", "old": "", "draft": False},
+                        {"path": "/shared.md", "short": "~/shared.md", "at": "2026-12-10T01:00:00+00:00", "project": "P1", "old": "", "draft": False},
+                    ],
+                    "urls": [{"url": "https://a.test", "at": "2026-12-10T01:00:00+00:00"}],
+                },
+                {
+                    "id": "dup-id",
+                    "tool": "Claude",
+                    "title": "Copy 2",
+                    "project": "P2",
+                    "files": [
+                        {"path": "/shared.md", "short": "~/shared.md", "at": "2026-12-10T02:00:00+00:00", "project": "P2", "old": "", "draft": False},
+                        {"path": "/b.md", "short": "~/b.md", "at": "2026-12-10T02:00:00+00:00", "project": "P2", "old": "", "draft": False},
+                    ],
+                    "urls": [
+                        {"url": "https://a.test", "at": "2026-12-10T02:00:00+00:00"},
+                        {"url": "https://b.test", "at": "2026-12-10T02:00:00+00:00"},
+                    ],
+                },
+            ],
+        }
+        with mock.patch.object(self.srv.sync, "current", return_value=(7, dup_data)):
+            st, merged = self.get("/api/session/dup-id")
+        self.assertEqual(st, 200)
+        self.assertEqual(merged["version"], 7)
+        self.assertEqual(merged["id"], "dup-id")
+        self.assertEqual([s["project"] for s in merged["summaries"]], ["P1", "P2"])
+        self.assertEqual([f["path"] for f in merged["files"]], ["/a.md", "/shared.md", "/b.md"])
+        shared = next(f for f in merged["files"] if f["path"] == "/shared.md")
+        self.assertEqual(shared["at"], "2026-12-10T02:00:00+00:00")
+        self.assertEqual([u["url"] for u in merged["urls"]], ["https://a.test", "https://b.test"])
+
+    def test_docs_and_links_endpoints(self):
+        notes_md = self.home / "Work/CCodex/notes.md"
+        notes_md.write_text("# Notes\n", encoding="utf-8")
+        draft_md = self.home / ".claude/draft.md"
+        draft_md.parent.mkdir(parents=True, exist_ok=True)
+        draft_md.write_text("# Draft\n", encoding="utf-8")
+        with (self.home / ".claude/projects/p/bbb.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-11T02:02:00Z",
+                "message": {
+                    "id": "mb2",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                    "content": [
+                        {"type": "tool_use", "name": "Write", "input": {"file_path": str(notes_md)}},
+                        {"type": "tool_use", "name": "Write", "input": {"file_path": str(draft_md)}},
+                    ],
+                },
+            }) + "\n")
+        self.srv.sync.invalidate()
+
+        status, docs = self.get("/api/docs?project=C-CodeX&limit=1")
+        self.assertEqual(status, 200)
+        self.assertIn("version", docs)
+        self.assertEqual(docs["total"], 2)
+        self.assertEqual(docs["old_total"], 0)
+        self.assertEqual(len(docs["items"]), 1)
+        self.assertIsNotNone(docs["next_cursor"])
+        self.assertEqual(docs["items"][0]["session_id"], "aaa")
+
+        status2, page2 = self.get(f"/api/docs?project=C-CodeX&limit=1&cursor={docs['next_cursor']}")
+        self.assertEqual(status2, 200)
+        self.assertIsNone(page2["next_cursor"])
+        self.assertNotEqual(page2["items"][0]["path"], docs["items"][0]["path"])
+
+        st_drafts, with_drafts = self.get("/api/docs?project=C-CodeX&drafts=1")
+        self.assertEqual(st_drafts, 200)
+        self.assertEqual(with_drafts["total"], 3)
+
+        doc_path = docs["items"][0]["path"]
+        self.assertEqual(self.post("/api/doc-state", {"path": doc_path, "state": "old"})[0], 200)
+        st_cur, docs_cur = self.get("/api/docs?project=C-CodeX&old=0")
+        self.assertEqual(st_cur, 200)
+        self.assertEqual((docs_cur["total"], docs_cur["old_total"]), (1, 1))
+        self.assertNotIn(doc_path, [f["path"] for f in docs_cur["items"]])
+
+        st_old, docs_old = self.get("/api/docs?project=C-CodeX&old=1")
+        self.assertEqual(st_old, 200)
+        self.assertEqual((docs_old["total"], docs_old["old_total"]), (1, 1))
+        self.assertEqual([f["path"] for f in docs_old["items"]], [doc_path])
+
+        st_links, links = self.get("/api/links?project=C-CodeX&q=superpowers")
+        self.assertEqual(st_links, 200)
+        self.assertIn("version", links)
+        self.assertEqual(links["total"], 1)
+        self.assertEqual(links["items"][0]["url"], "https://github.com/obra/superpowers")
+        self.assertEqual(links["items"][0]["session_id"], "aaa")
 
 
 if __name__ == "__main__":
