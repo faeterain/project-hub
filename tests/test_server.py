@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import build
 import hub
 import server
 import store
@@ -152,8 +153,12 @@ class ServerTests(unittest.TestCase):
         v1 = self.get("/api/version")[1]["version"]
         status, empty = self.get(f"/api/changes?since={v1}")
         self.assertEqual(status, 200)
-        self.assertEqual(set(empty.keys()), {"version", "changed", "removed"})
-        self.assertEqual((empty["version"], empty["changed"], empty["removed"]), (v1, [], []))
+        self.assertEqual(set(empty.keys()), {"version", "changed", "removed", "reset"})
+        self.assertEqual((empty["version"], empty["changed"], empty["removed"], empty["reset"]), (v1, [], [], False))
+
+        status, reset = self.get(f"/api/changes?since={v1 + 5}")
+        self.assertEqual(status, 200)
+        self.assertEqual(reset, {"version": v1, "changed": [], "removed": [], "reset": True})
 
         self.assertEqual(self.post("/api/rename", {"id": "aaa", "title": "Renamed"})[0], 200)
         status, diff = self.get(f"/api/changes?since={v1}")
@@ -161,6 +166,32 @@ class ServerTests(unittest.TestCase):
         self.assertGreater(diff["version"], v1)
         self.assertEqual(diff["changed"], ["aaa"])
         self.assertEqual(diff["removed"], [])
+        self.assertFalse(diff["reset"])
+
+    def test_failing_first_build_returns_503(self):
+        with mock.patch.object(build, "build_data", side_effect=RuntimeError("db broken")):
+            for path in ("/api/data", "/api/version", "/api/changes?since=0"):
+                status, body = self.get(path)
+                self.assertEqual(status, 503, path)
+                self.assertIn("error", body, path)
+            for path in ("/api/open", "/api/view"):
+                status, body = self.post(path, {"path": "/tmp/doc.md"})
+                self.assertEqual(status, 503, path)
+                self.assertIn("error", body, path)
+
+    def test_failing_request_path_build_serves_old_data_and_version(self):
+        status, old_data = self.get("/api/data")
+        self.assertEqual(status, 200)
+        old_ver = old_data["version"]
+        self.srv.sync.invalidate()
+
+        with mock.patch.object(build, "build_data", side_effect=RuntimeError("temp boom")):
+            status, data = self.get("/api/data")
+            self.assertEqual(status, 200)
+            self.assertEqual(data["version"], old_ver)
+            self.assertEqual(data["sessions"], old_data["sessions"])
+            v_status, v_body = self.get("/api/version")
+            self.assertEqual((v_status, v_body["version"]), (200, old_ver))
 
     def test_cmd_serve_starts_and_stops_sync(self):
         events: list[str] = []

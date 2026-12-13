@@ -107,23 +107,27 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/ping":
             self._send_json(200, {"app": "project-hub"})
             return
-        if path == "/api/version":
-            self._send_json(200, {"version": self.server.sync.current_version()})
-            return
-        if path == "/api/changes":
-            qs = parse_qs(urlsplit(self.path).query)
-            try:
-                since = int(qs.get("since", ["0"])[0])
-            except ValueError:
-                since = 0
-            self._send_json(200, self.server.sync.changed_since(since))
-            return
-        if path == "/api/data":
-            version, data = self.server.sync.current()
-            payload = {**data, "version": version}
-            with self.server.data_lock:
-                self.server.last_data = payload
-            self._send_json(200, payload)
+        try:
+            if path == "/api/version":
+                self._send_json(200, {"version": self.server.sync.current_version()})
+                return
+            if path == "/api/changes":
+                qs = parse_qs(urlsplit(self.path).query)
+                try:
+                    since = int(qs.get("since", ["0"])[0])
+                except ValueError:
+                    since = 0
+                self._send_json(200, self.server.sync.changed_since(since))
+                return
+            if path == "/api/data":
+                version, data = self.server.sync.current()
+                payload = {**data, "version": version}
+                with self.server.data_lock:
+                    self.server.last_data = payload
+                self._send_json(200, payload)
+                return
+        except watch.SyncUnavailableError as e:
+            self._send_json(503, {"error": str(e)})
             return
         if path == "/api/apply-preview":
             st = store.load(self.server.home)
@@ -280,7 +284,12 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(fp, str) or not fp:
                 self._send_json(400, {"error": "Expected path (str)"})
                 return
-            if not self._is_allowed_doc(fp):
+            try:
+                allowed = self._is_allowed_doc(fp)
+            except watch.SyncUnavailableError as e:
+                self._send_json(503, {"error": str(e)})
+                return
+            if not allowed:
                 self._send_json(404, {"error": "Document not in listed sessions"})
                 return
             try:
@@ -296,7 +305,12 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(fp, str) or not fp:
                 self._send_json(400, {"error": "Expected path (str)"})
                 return
-            if not self._is_allowed_doc(fp):
+            try:
+                allowed = self._is_allowed_doc(fp)
+            except watch.SyncUnavailableError as e:
+                self._send_json(503, {"error": str(e)})
+                return
+            if not allowed:
                 self._send_json(404, {"error": "Không tìm thấy file trong danh sách"})
                 return
             try:

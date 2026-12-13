@@ -61,6 +61,7 @@ def _failed_tools(warnings: list[str]) -> set[str]:
 
 
 def _carry_over_failed(new_data: dict, prev_data: dict | None) -> dict:
+    # shortcut: carry-over is per tool so one failed agy db also carries sessions of the healthy one, track per db if that matters
     if prev_data is None:
         return new_data
     failed = _failed_tools(new_data.get("warnings", []))
@@ -100,6 +101,10 @@ def _group_by_id(sessions: list[dict]) -> dict[str, list[dict]]:
     return grouped
 
 
+class SyncUnavailableError(RuntimeError):
+    pass
+
+
 class SyncState:
     def __init__(
         self,
@@ -128,6 +133,7 @@ class SyncState:
         self._last_sig: tuple | None = None
         self._last_build_end: float | None = None
         self._last_build_dur = 0.0
+        self._last_build_failed = False
         self._dirty_seq = 0
         self._built_seq = 0
         self._tick_error: str | None = None
@@ -144,7 +150,8 @@ class SyncState:
         thread = self._thread
         if thread is not None:
             thread.join(timeout=5.0)
-            self._thread = None
+            if not thread.is_alive():
+                self._thread = None
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
@@ -158,77 +165,105 @@ class SyncState:
     def _is_dirty_locked(self) -> bool:
         return self._data is None or self._built_seq != self._dirty_seq
 
+    def _failure_throttled_locked(self, now: float) -> bool:
+        if not self._last_build_failed or self._last_build_end is None:
+            return False
+        wait = max(self._min_interval, 3.0 * self._last_build_dur)
+        return (now - self._last_build_end) < wait
+
+    def _require_data_locked(self) -> dict:
+        if self._data is None:
+            raise SyncUnavailableError(self._tick_error or "sync: no data available")
+        return self._data
+
     def _build_locked(self, sig_before: tuple | None = None) -> None:
         # Capture dirty_seq and signature before building so mid-build edits trigger another build
         with self._state_lock:
             seq_before = self._dirty_seq
-        if sig_before is None:
-            sig_before = signature(self.home)
 
         t0 = self._clock()
-        new_data = build.build_data(self.home)
-        t1 = self._clock()
-        dur = max(0.0, t1 - t0)
+        new_data: dict | None = None
+        try:
+            if sig_before is None:
+                sig_before = signature(self.home)
+            new_data = build.build_data(self.home)
+        finally:
+            t1 = self._clock()
+            dur = max(0.0, t1 - t0)
+            with self._state_lock:
+                self._last_build_end = t1
+                self._last_build_dur = dur
+                if new_data is None:
+                    self._last_build_failed = True
+                else:
+                    prev_data = self._data
+                    if self._tick_error is not None:
+                        warnings = list(new_data.get("warnings", []))
+                        warnings.append(self._tick_error)
+                        new_data = {**new_data, "warnings": warnings}
+                        self._tick_error = None
 
-        with self._state_lock:
-            prev_data = self._data
-            if self._tick_error is not None:
-                warnings = list(new_data.get("warnings", []))
-                warnings.append(self._tick_error)
-                new_data = {**new_data, "warnings": warnings}
-                self._tick_error = None
+                    new_data = _carry_over_failed(new_data, prev_data)
 
-            new_data = _carry_over_failed(new_data, prev_data)
+                    if prev_data is None or new_data != prev_data:
+                        new_ver = self._version + 1
+                        new_by_id = _group_by_id(new_data.get("sessions", []))
+                        prev_by_id = self._by_id
+                        for sid, group in new_by_id.items():
+                            if prev_by_id.get(sid) != group:
+                                self._session_version[sid] = new_ver
+                                self._removed.pop(sid, None)
+                        for sid in prev_by_id:
+                            if sid not in new_by_id:
+                                self._removed[sid] = new_ver
+                                self._session_version.pop(sid, None)
+                        self._version = new_ver
+                        self._data = new_data
+                        self._by_id = new_by_id
 
-            if prev_data is None or new_data != prev_data:
-                new_ver = self._version + 1
-                new_by_id = _group_by_id(new_data.get("sessions", []))
-                prev_by_id = self._by_id
-                for sid, group in new_by_id.items():
-                    if prev_by_id.get(sid) != group:
-                        self._session_version[sid] = new_ver
-                        self._removed.pop(sid, None)
-                for sid in prev_by_id:
-                    if sid not in new_by_id:
-                        self._removed[sid] = new_ver
-                        self._session_version.pop(sid, None)
-                self._version = new_ver
-                self._data = new_data
-                self._by_id = new_by_id
-
-            self._last_sig = sig_before
-            self._last_build_end = t1
-            self._last_build_dur = dur
-            self._built_seq = seq_before
+                    self._last_sig = sig_before
+                    self._built_seq = seq_before
+                    self._last_build_failed = False
 
     def _ensure_fresh(self) -> None:
+        now = self._clock()
         with self._state_lock:
-            if not self._is_dirty_locked():
+            if not self._is_dirty_locked() or self._failure_throttled_locked(now):
                 return
         with self._build_lock:
+            now = self._clock()
             with self._state_lock:
-                if not self._is_dirty_locked():
+                if not self._is_dirty_locked() or self._failure_throttled_locked(now):
                     return
-            self._build_locked()
+            try:
+                self._build_locked()
+            except Exception as e:
+                with self._state_lock:
+                    self._tick_error = f"sync: {e}"
 
     def current(self) -> tuple[int, dict]:
         self._ensure_fresh()
         with self._state_lock:
-            assert self._data is not None
-            return self._version, self._data
+            data = self._require_data_locked()
+            return self._version, data
 
     def current_version(self) -> int:
         self._ensure_fresh()
         with self._state_lock:
+            self._require_data_locked()
             return self._version
 
     def changed_since(self, version: int) -> dict:
         self._ensure_fresh()
         with self._state_lock:
+            self._require_data_locked()
+            if version > self._version:
+                return {"version": self._version, "changed": [], "removed": [], "reset": True}
             return {
                 "version": self._version,
                 "changed": sorted(sid for sid, v in self._session_version.items() if v > version),
                 "removed": sorted(sid for sid, v in self._removed.items() if v > version),
+                "reset": False,
             }
 
     def _tick(self) -> None:
@@ -237,13 +272,16 @@ class SyncState:
                 sig = signature(self.home)
                 now = self._clock()
                 with self._state_lock:
+                    if self._failure_throttled_locked(now):
+                        return
                     first = self._data is None
                     dirty = self._built_seq != self._dirty_seq
                     last_sig = self._last_sig
                     last_end = self._last_build_end
                     last_dur = self._last_build_dur
+                    failed = self._last_build_failed
 
-                should_build = first or dirty
+                should_build = first or dirty or failed
                 if not should_build and last_end is not None:
                     elapsed = now - last_end
                     wait = max(self._min_interval, 3.0 * last_dur)

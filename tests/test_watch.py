@@ -345,6 +345,7 @@ class SyncStateTests(unittest.TestCase):
         with mock.patch.object(build, "build_data", fail_once):
             sync._tick()
             _append_user_turn(self.home / ".claude/projects/p/aaa.jsonl", "2026-12-11T04:05:00Z", "After err")
+            self.clock.advance(5.0)
             sync._tick()
 
         v, data = sync.current()
@@ -414,6 +415,119 @@ class SyncStateTests(unittest.TestCase):
             self.assertEqual(calls, 2)
         s = next(x for x in sync.current()[1]["sessions"] if x["id"] == "aaa")
         self.assertEqual(s["last"], "Mid-build edit")
+
+    def test_permanently_failing_build_is_throttled_across_ticks(self):
+        calls = 0
+
+        def always_fail(home):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("always broken")
+
+        sync = watch.SyncState(self.home, min_interval=5.0, clock=self.clock)
+        with mock.patch.object(build, "build_data", always_fail):
+            for _ in range(5):
+                sync._tick()
+                self.clock.advance(2.0)
+
+        self.assertLessEqual(calls, 2)
+
+    def test_failing_build_throttles_dirty_and_scales_with_duration(self):
+        calls = 0
+
+        def slow_fail(home):
+            nonlocal calls
+            calls += 1
+            self.clock.advance(4.0)
+            raise RuntimeError("slow fail")
+
+        sync = watch.SyncState(self.home, min_interval=5.0, clock=self.clock)
+        sync._tick()
+        v1, d1 = sync.current()
+        sync.invalidate()
+
+        with mock.patch.object(build, "build_data", slow_fail):
+            # Request path catches error and returns last good data
+            v_err, d_err = sync.current()
+            self.assertEqual((calls, v_err, d_err), (1, v1, d1))
+            self.assertEqual(sync.current_version(), v1)
+
+            # Still dirty, but 3x duration (12s) backoff blocks immediate retries
+            sync.invalidate()
+            self.clock.advance(11.9)
+            sync._tick()
+            self.assertEqual(calls, 1)
+
+            self.clock.advance(0.1)
+            sync._tick()
+            self.assertEqual(calls, 2)
+
+        # Next successful build after backoff includes the saved failure warning
+        self.clock.advance(12.0)
+        v2, d2 = sync.current()
+        self.assertEqual(v2, v1 + 1)
+        self.assertTrue(any("slow fail" in w for w in d2["warnings"]))
+
+    def test_invalidate_during_build_triggers_rebuild_on_current(self):
+        real_build = build.build_data
+        calls = 0
+
+        sync = watch.SyncState(self.home, min_interval=5.0, clock=self.clock)
+
+        def build_with_mid_invalidate(home):
+            nonlocal calls
+            calls += 1
+            res = real_build(home)
+            if calls == 1:
+                store.update(home, lambda st: st["projects"].append("MidBuildProj"))
+                sync.invalidate()
+            return res
+
+        with mock.patch.object(build, "build_data", build_with_mid_invalidate):
+            v1, d1 = sync.current()
+            self.assertEqual(calls, 1)
+            self.assertNotIn("MidBuildProj", d1["projects"])
+
+            v2, d2 = sync.current()
+            self.assertEqual((calls, v2), (2, v1 + 1))
+            self.assertIn("MidBuildProj", d2["projects"])
+
+    def test_changed_since_reset_flag(self):
+        sync = watch.SyncState(self.home, min_interval=5.0, clock=self.clock)
+        sync._tick()
+        v1 = sync.current_version()
+
+        same = sync.changed_since(v1)
+        self.assertFalse(same["reset"])
+        older = sync.changed_since(0)
+        self.assertFalse(older["reset"])
+
+        future = sync.changed_since(v1 + 1)
+        self.assertEqual(future, {"version": v1, "changed": [], "removed": [], "reset": True})
+
+    def test_stop_clears_thread_only_when_ended(self):
+        sync = watch.SyncState(self.home, min_interval=5.0, clock=self.clock)
+
+        class StubThread:
+            def __init__(self, alive: bool):
+                self.alive = alive
+                self.joined = False
+
+            def join(self, timeout=None):
+                self.joined = True
+
+            def is_alive(self):
+                return self.alive
+
+        stuck = StubThread(alive=True)
+        sync._thread = stuck
+        sync.stop()
+        self.assertTrue(stuck.joined)
+        self.assertIs(sync._thread, stuck)
+
+        stuck.alive = False
+        sync.stop()
+        self.assertIsNone(sync._thread)
 
 
 if __name__ == "__main__":
