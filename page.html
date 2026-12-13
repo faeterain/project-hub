@@ -17,14 +17,15 @@
  input[type=search]{width:100%}.tools{width:100%}
  th:nth-child(n+3),tr.s td:nth-child(n+3){display:none}}.draft-toggle{display:flex;align-items:center;gap:6px;color:var(--faint);font-size:13px;margin:0 0 12px}.item .act{flex-wrap:wrap;justify-content:flex-end}.heat{overflow-x:auto}@media(max-width:760px){.item{grid-template-columns:minmax(0,1fr)}.item .act{grid-column:1;grid-row:auto;justify-content:flex-start}.tabs button{padding:8px}.resume{padding:16px}}
 .doc-name{border:0;padding:0;font-weight:500;flex:0 1 auto;min-width:0;text-align:left}.doc-name:hover{background:transparent;text-decoration:underline;text-underline-offset:3px}.doc.old .doc-name{color:var(--muted)}
-dialog.viewer{width:min(1040px,96vw);max-width:none;height:92vh;max-height:none;padding:0;overflow:hidden}dialog.viewer[open]{display:flex;flex-direction:column}.vhead{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}.vhead>div{flex:1;min-width:0}.vhead button{flex:none}.vbody{flex:1;min-height:0;display:grid;place-items:center}.vbody iframe{width:100%;height:100%;border:0;background:#fff}.vbody img{max-width:100%;max-height:100%;object-fit:contain}.vbody p{margin:0;padding:20px;text-align:center}.vnote{margin:0;padding:6px 16px;border-bottom:1px solid var(--line)}.item .doc-name{justify-self:start;max-width:100%}
+dialog.viewer{width:min(1040px,96vw);max-width:none;height:92vh;max-height:none;padding:0;overflow:hidden}dialog.viewer[open]{display:flex;flex-direction:column}.vhead{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}.vhead>div{flex:1;min-width:0}.vhead button{flex:none}.vbody{position:relative;flex:1;min-height:0;display:grid;place-items:center}.vcontent{width:100%;height:100%;min-height:0;display:grid;place-items:center;overflow:hidden}.vbody iframe{width:100%;height:100%;border:0;background:#fff}.vbody img{max-width:100%;max-height:100%;object-fit:contain}.vbody p{margin:0;padding:20px;text-align:center}.vnote{margin:0;padding:6px 16px;border-bottom:1px solid var(--line)}.item .doc-name{justify-self:start;max-width:100%}
 .vtop,.vexit{display:none}
 dialog.viewer.fs{margin:0;inset:0;width:100vw;height:100dvh;max-width:none;border:0;border-radius:0}
 .viewer.fs .vhead{position:absolute;top:0;left:0;right:0;z-index:3;background:var(--panel);transform:translateY(-100%);transition:transform .18s}
 .viewer.fs .vtop{display:block;position:absolute;top:0;left:0;right:0;height:16px;z-index:2}
 .viewer.fs .vtop:hover~.vhead,.viewer.fs.fs-armed .vhead:hover,.viewer.fs .vhead:has(:focus-visible){transform:translateY(0)}
 .viewer.fs .vexit{display:block}.viewer.fs .venter{display:none}
-@media(hover:none){.viewer.fs .vhead{position:static;transform:translateY(0)}}
+.vedge{position:absolute;left:0;top:0;bottom:0;width:16px;z-index:1}.vdrawer{position:absolute;inset:0 auto 0 0;width:min(320px, 100%);z-index:2;overflow:auto;background:var(--panel);border-right:1px solid var(--line);box-shadow:8px 0 24px #0006}.vdrawer[hidden]{display:none}.vdrawer summary{padding:12px 16px;overflow-wrap:anywhere}.vdrawer summary .sub{display:block}.vdrawer button{display:block;width:calc(100% - 16px);margin:4px 8px;text-align:left;overflow-wrap:anywhere}.vdrawer button[aria-current=true]{background:var(--hover);border-color:var(--muted)}
+@media(hover:none){.viewer.fs .vtop{display:none}.viewer.fs .vhead{position:static;transform:translateY(0)}}
 @media(max-width:760px){.venter{display:none}dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
 #toast{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:min(420px,calc(100vw - 40px))}#toast button{padding:5px 10px;font-size:13px}#toast .toast-close{border-color:transparent;padding:4px 8px;line-height:1}
 </style>
@@ -322,7 +323,7 @@ function collect(list, key, id, project, ignoreRange){
   list.forEach(function(s){
     (s[key] || []).forEach(function(x){
       if (!seen[x[id]] && (!project || x.project === project) && (key !== "files" || state.showDraft || !x.draft) && (ignoreRange || !x.at || !project || inRange(x.at, x.at))) {
-        seen[x[id]] = 1; out.push(Object.assign({session:s.title}, x));
+        seen[x[id]] = 1; out.push(Object.assign({}, x, {session:s.title, session_id:s.id}));
       }
     });
   });
@@ -373,23 +374,94 @@ function pinnedCard(){
   if (!mine.length) card.append(el("div", {class:"hint", text:"Bấm hình ghim ở một tài liệu để giữ nó ở đây."}));
   return card;
 }
-function docList(files){
+function docList(files, sessionId){
   var docs = files.filter(function(f){ return state.showDraft || !f.draft; }).slice().sort(function(a,b){ return (!!a.old - !!b.old) || b.at.localeCompare(a.at); });
   var box = el("div");
   (state.allDocs ? docs : docs.slice(0, 5)).forEach(function(f){
     box.append(el("div", {class:"doc" + (f.old ? " old" : "")}, icon(FILE_ICON),
-      el("button", {class:"doc-name clip", title:f.short, text:base(f.path), on:function(e){ e.stopPropagation(); openViewer(f); }}),
+      el("button", {class:"doc-name clip", title:f.short, text:base(f.path), on:function(e){ e.stopPropagation(); openViewer(f, sessionId); }}),
       el("span", {class:"where clip", text:f.old ? f.old : dir(f.short).split("/").slice(-2).join("/")}), urlButton(f), pinButton(f)));
   });
   if (docs.length > 5) box.append(el("button", {class:"doc-more", text:state.allDocs ? "Thu gọn" : "Xem thêm " + (docs.length - 5) + " tài liệu", on:function(e){ e.stopPropagation(); state.allDocs = !state.allDocs; render(); }}));
   return box;
 }
-function openViewer(f){
-  var name = base(f.path), body = el("div", {class:"vbody"}, el("p", {class:"sub", role:"status", text:"Đang mở tài liệu…"}));
+function buildDrawer(project, currentPath, sessionId){
+  var drawer = el("div", {class:"vdrawer", "aria-label":"Danh sách file", hidden:""});
+  drawer.currentPath = currentPath;
+  drawer.sessionId = sessionId;
+  var all = DATA.filter(function(s){ return s.project === project; });
+  var list = sessions(project);
+  if (!list.some(function(s){ return s.id === sessionId; })) list = all;
+  list = list.slice().sort(function(a,b){ return b.end.localeCompare(a.end); });
+  list.forEach(function(s){
+    var files = (s.files || []).filter(function(f){ return state.showDraft || !f.draft; });
+    if (!files.length) return;
+    var block = el("details", {"data-session":s.id}, el("summary", {},
+      el("span", {text:s.title}), el("span", {class:"sub", text:when(s.end) + " · " + files.length + " file"})));
+    var loaded = false;
+    function populate(){
+      if (loaded || !block.open) return;
+      loaded = true;
+      getSessionFiles(s).then(function(fs){
+        fs.filter(function(f){ return state.showDraft || !f.draft; }).forEach(function(f){
+          block.append(el("button", {text:base(f.path), title:f.short || f.path, "data-path":f.path,
+            "aria-current":String(drawer.currentPath === f.path && drawer.sessionId === s.id),
+            on:function(){ switchDoc(f, s.id); }}));
+        });
+        if (drawer.focusCurrent) {
+          var current = drawer.querySelector('button[aria-current="true"]');
+          if (current) { current.focus({preventScroll:true}); drawer.focusCurrent = false; }
+        }
+      }).catch(function(){ block.append(el("p", {class:"sub", text:"Không đọc được danh sách file"})); });
+    }
+    block.addEventListener("toggle", populate);
+    if (s.id === sessionId) { block.open = true; populate(); }
+    drawer.append(block);
+  });
+  return drawer;
+}
+function switchDoc(f, sessionId){
+  var dlg = document.querySelector("dialog.viewer[open]");
+  if (dlg && dlg.switchDoc) dlg.switchDoc(f, sessionId);
+}
+function openViewer(f, sessionId){
+  var owner = DATA.find(function(s){ return s.id === (sessionId || f.session_id); });
+  if (!owner) owner = DATA.filter(function(s){ return (s.files || []).some(function(x){ return x.path === f.path; }); })
+    .sort(function(a,b){ return b.end.localeCompare(a.end); })[0];
+  sessionId = owner ? owner.id : null;
+  var project = owner ? owner.project : state.project;
+  var name = base(f.path), content = el("div", {class:"vcontent"});
+  var body = el("div", {class:"vbody"}, content);
+  var drawer = buildDrawer(project, f.path, sessionId), drawerTimer;
+  var drawerButton = el("button", {text:"Danh sách file", "aria-expanded":"false", on:function(){
+    if (drawer.hidden) openDrawer(true); else closeDrawer(false);
+  }});
+  body.append(el("div", {class:"vedge", "aria-hidden":"true"}), drawer);
+  function openDrawer(focus){
+    clearTimeout(drawerTimer);
+    drawer.hidden = false;
+    drawerButton.setAttribute("aria-expanded", "true");
+    if (focus) {
+      drawer.focusCurrent = true;
+      var current = drawer.querySelector('button[aria-current="true"]');
+      if (current) { current.closest("details").open = true; current.focus({preventScroll:true}); drawer.focusCurrent = false; }
+    }
+  }
+  function closeDrawer(restore){
+    clearTimeout(drawerTimer);
+    drawer.focusCurrent = false;
+    if (restore || drawer.contains(document.activeElement)) drawerButton.focus({preventScroll:true});
+    drawer.hidden = true;
+    drawerButton.setAttribute("aria-expanded", "false");
+  }
+  [body.querySelector(".vedge"), drawer].forEach(function(edge){
+    edge.addEventListener("mouseenter", function(){ openDrawer(false); });
+    edge.addEventListener("mouseleave", function(){ drawerTimer = setTimeout(function(){ closeDrawer(false); }, 300); });
+  });
   var close = el("button", {text:"Đóng", on:function(){ dlg.close(); }});
   var dlg = el("dialog", {class:"viewer", "aria-label":name},
     el("div", {class:"vhead"}, el("div", {}, el("h2", {class:"clip", text:name}), el("div", {class:"sub clip", text:f.short})),
-      el("button", {text:"Mở bằng app", on:openInApp}),
+      drawerButton, el("button", {text:"Mở bằng app", on:openInApp}),
       el("button", {class:"venter", text:"Toàn màn hình", on:enterFs}),
       el("button", {class:"vexit", text:"X", "aria-label":"Thoát toàn màn hình", on:exitFs}), close),
     body);
@@ -418,7 +490,7 @@ function openViewer(f){
     }
   }
   function escapeStep(){
-    // The file drawer will take priority when it is added
+    if (!drawer.hidden) { closeDrawer(true); return true; }
     if (dlg.classList.contains("fs")) { exitFs(); return true; }
     return false;
   }
@@ -458,6 +530,27 @@ function openViewer(f){
       showToast("Tài liệu đã đổi", [{text:"Tải lại", on:reload}], "doc");
     } finally { stampBusy = false; }
   }
+  dlg.switchDoc = function(next, nextSession){
+    ++viewSeq;
+    stopWaiting();
+    f = next;
+    sessionId = nextSession || next.session_id || sessionId;
+    name = base(f.path);
+    loadedStamp = null;
+    notifiedStamps.clear();
+    dlg.querySelectorAll(".vnote").forEach(function(n){ n.remove(); });
+    hideToast("doc");
+    dlg.querySelector("h2").textContent = name;
+    dlg.querySelector(".vhead .sub").textContent = f.short || f.path;
+    dlg.setAttribute("aria-label", name);
+    drawer.currentPath = f.path;
+    drawer.sessionId = sessionId;
+    drawer.querySelectorAll("button[data-path]").forEach(function(b){
+      b.setAttribute("aria-current", String(b.dataset.path === f.path && b.closest("details").dataset.session === sessionId));
+    });
+    say("Đang mở tài liệu…", "status");
+    load(false);
+  };
   function reload(){
     stopWaiting();
     dlg.querySelectorAll(".vnote").forEach(function(n){ n.remove(); });
@@ -466,7 +559,7 @@ function openViewer(f){
     load(false);
   }
   function stopWaiting(){ clearTimeout(timer); removeEventListener("message", onMessage); }
-  function say(text, role){ body.textContent = ""; body.append(el("p", {class:"sub", role:role, text:text})); }
+  function say(text, role){ content.textContent = ""; content.append(el("p", {class:"sub", role:role, text:text})); }
   // closing frees the viewer's memory once the real app has the file
   function openInApp(){
     api("/api/open", {path:f.path}).then(function(){ dlg.close(); }).catch(function(e){ alert("Không mở được tài liệu: " + e.message); });
@@ -485,9 +578,9 @@ function openViewer(f){
       // Every other kind stays isolated
       if (r.kind !== "pdf") frame.sandbox = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
       var view = r.kind === "image" ? el("img", {src:r.url, alt:name}) : el("iframe", frame);
-      body.textContent = "";
+      content.textContent = "";
       if (fallback) dlg.insertBefore(el("p", {class:"vnote sub", role:"status", text:"Đang xem bản dự phòng (Quick Look), màu và chi tiết có thể khác."}), body);
-      body.append(view);
+      content.append(view);
       if (r.kind === "slides") awaitSlides(view);
     } catch (e) {
       if (dlg.open && seq === viewSeq) say("Không xem được: " + e.message, "alert");
@@ -512,12 +605,14 @@ function openViewer(f){
     removeEventListener("message", onFrameKey);
     ++viewSeq;
     clearInterval(stampTimer);
+    clearTimeout(drawerTimer);
     stopWaiting();
     onDialogClose(dlg);
     dlg.remove();
     maybeFlush();
   };
   document.body.append(dlg); dlg.showModal(); mountToast(); close.focus();
+  say("Đang mở tài liệu…", "status");
   load(false);
   stampTimer = setInterval(checkStamp, POLL_MS);
 }
@@ -555,7 +650,7 @@ function sessionTable(list){
       body.append(detail);
       getSessionFiles(s).then(function(fs){
         if (!detail.isConnected || state.open !== s.id) return;
-        if (fs && fs.length) box.insertBefore(docList(fs), foot);
+        if (fs && fs.length) box.insertBefore(docList(fs, s.id), foot);
       });
     }
   }

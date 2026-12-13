@@ -259,6 +259,7 @@ def check_fullscreen(browser, url, home, out) -> None:
                 if (!d) return false;
                 const h = d.querySelector('.vhead');
                 return matchMedia('(hover:none)').matches && getComputedStyle(h).position === 'static' &&
+                    getComputedStyle(d.querySelector('.vtop')).display === 'none' &&
                     d.querySelector('.vbody').getBoundingClientRect().top >= h.getBoundingClientRect().bottom;
             }""")
         finally:
@@ -267,6 +268,135 @@ def check_fullscreen(browser, url, home, out) -> None:
     finally:
         page.close()
     print("fullscreen ok")
+
+
+def check_drawer(browser, url, home, out) -> None:
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script("window.HUB_POLL_MS = 300")
+
+    def open_doc(name, session="aaa"):
+        page.evaluate("""([name, id]) => {
+            const s = DATA.find(s => s.id === id);
+            openViewer(s.files.find(f => f.path.endsWith('/' + name)), id);
+        }""", [name, session])
+        page.wait_for_selector("dialog.viewer iframe")
+
+    def toggle():
+        page.get_by_role("button", name="Danh sách file", exact=True).click()
+        page.wait_for_selector(".vdrawer:not([hidden])")
+
+    def choose(name):
+        page.locator(".vdrawer").get_by_role("button", name=name, exact=True).click()
+        page.wait_for_selector(f".vhead h2:text-is('{name}')")
+
+    def gone():
+        page.wait_for_selector("dialog.viewer", state="detached")
+
+    try:
+        page.goto(url)
+        page.wait_for_selector("nav button")
+        page.wait_for_function("DATA.some(s => s.id === 'bbb' && (s.files || []).some(f => f.path.endsWith('/drawer.md')))")
+        page.evaluate("""() => {
+            state.project = 'C-CodeX';
+            window.drawerLoads = {};
+            const original = getSessionFiles;
+            getSessionFiles = s => {
+                drawerLoads[s.id] = (drawerLoads[s.id] || 0) + 1;
+                return original(s);
+            };
+        }""")
+        open_doc("plan.md")
+        page.frame_locator("dialog.viewer iframe").locator("h1").wait_for()
+        box = page.locator("dialog.viewer").bounding_box()
+        page.mouse.move(box["x"] + 4, box["y"] + box["height"] / 2)
+        page.wait_for_selector(".vdrawer:not([hidden])")
+        assert page.locator(".vdrawer details").count() == 2
+        page.wait_for_selector(".vdrawer button[aria-current=true]:text-is('plan.md')")
+        assert page.evaluate("drawerLoads.aaa === 1 && !drawerLoads.bbb")
+        page.locator(".vdrawer details:not([open]) summary").click()
+        page.wait_for_selector(".vdrawer button:text-is('drawer.md')")
+        page.locator('.vdrawer details[data-session=bbb] summary').click()
+        page.locator('.vdrawer details[data-session=bbb] summary').click()
+        choose("drawer.md")
+        assert page.evaluate("drawerLoads.bbb === 1")
+        page.frame_locator("dialog.viewer iframe").locator("h1", has_text="Drawer").wait_for()
+        assert page.locator("dialog.viewer[open]").count() == 1
+        page.get_by_role("button", name="Mở bằng app", exact=True).click()
+        gone()
+
+        open_doc("broken.pptx")
+        page.wait_for_selector(".vnote")
+        toggle()
+        choose("plan.md")
+        page.frame_locator("dialog.viewer iframe").locator("h1").wait_for()
+        assert not page.locator(".vnote").count()
+
+        # Hold the first response while the last selection finishes
+        held = []
+        page.route("**/api/view", lambda r: held.append(r) if r.request.post_data_json["path"].endswith('/drawer.md') else r.continue_())
+        page.locator(".vdrawer details:not([open]) summary").click()
+        with page.expect_request(lambda r: r.url.endswith('/api/view') and r.post_data_json['path'].endswith('/drawer.md')):
+            choose("drawer.md")
+        with page.expect_request(lambda r: r.url.endswith('/api/view') and r.post_data_json['path'].endswith('/plan.md')):
+            choose("plan.md")
+        page.frame_locator("dialog.viewer iframe").locator("h1", has_text="Plan").wait_for()
+        assert len(held) == 1
+        with page.expect_response(lambda r: r.url.endswith('/api/view') and r.request.post_data_json['path'].endswith('/drawer.md')) as obsolete:
+            held[0].fulfill(json={"kind": "html", "url": "/obsolete-drawer-response"})
+        obsolete.value.finished()
+        page.frame_locator("dialog.viewer iframe").locator("h1", has_text="Plan").wait_for()
+        assert page.locator("dialog.viewer iframe").get_attribute("src") != "/obsolete-drawer-response"
+        page.unroute("**/api/view")
+        assert page.locator(".vdrawer button[aria-current=true]").inner_text() == "plan.md"
+        page.mouse.move(1100, 700)
+        page.wait_for_selector(".vdrawer[hidden]", state="attached")
+        toggle()
+        assert page.locator(".vdrawer button[aria-current=true]").evaluate("e => e === document.activeElement")
+        assert not page.evaluate(CONTRAST)
+        page.screenshot(path=f"{out}/viewer_drawer.png")
+        page.keyboard.press("Escape")
+        page.wait_for_selector(".vdrawer[hidden]", state="attached")
+        assert page.get_by_role("button", name="Danh sách file").evaluate("e => e === document.activeElement")
+        assert page.locator("dialog.viewer[open]").count() == 1
+
+        page.get_by_role("button", name="Toàn màn hình", exact=True).click()
+        page.wait_for_selector("dialog.viewer.fs")
+        page.mouse.move(500, 5)
+        toggle()
+        page.keyboard.press("Escape")
+        page.wait_for_selector(".vdrawer[hidden]", state="attached")
+        assert page.locator("dialog.viewer.fs[open]").count() == 1
+        page.keyboard.press("Escape")
+        page.wait_for_selector("dialog.viewer[open]:not(.fs)")
+        page.keyboard.press("Escape")
+        gone()
+
+        # An owning session hidden by filters still appears
+        page.evaluate("state.tool = 'Codex'; state.from = '2099-01-01'")
+        open_doc("plan.md")
+        toggle()
+        assert page.locator(".vdrawer details").count() == 2
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        gone()
+        page.evaluate("state.tool = ''; state.from = ''")
+        page.set_viewport_size({"width": 390, "height": 844})
+        open_doc("plan.md")
+        toggle()
+        page.wait_for_selector(".vdrawer button[aria-current=true]")
+        bounds = page.locator(".vdrawer").bounding_box()
+        assert bounds["x"] >= 0 and bounds["x"] + bounds["width"] <= 390
+        assert page.locator("dialog.viewer").bounding_box()["width"] == 390
+        page.screenshot(path=f"{out}/viewer_drawer_mobile.png")
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        gone()
+        assert not errors, errors
+    finally:
+        page.close()
+    print("drawer ok")
 
 
 def check_viewer_stale(browser, url, home, srv, out) -> None:
@@ -911,6 +1041,24 @@ def main(out: str) -> None:
                     print(name, "| errors:", errors, "| alerts:", alerts, "| external:", external, "| overflow:", over, "| low contrast:", low)
                     assert not (errors or alerts or external or low) and over <= 0
                     page.close()
+                drawer_file = home / "Work/CCodex/drawer.md"
+                drawer_file.write_text("# Drawer\n", encoding="utf-8")
+                session_path = home / ".claude/projects/p/bbb.jsonl"
+                original_session = session_path.read_bytes()
+                with session_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "assistant", "timestamp": "2026-12-11T02:02:00Z", "message": {
+                        "id": "drawer-file", "content": [{"type": "tool_use", "name": "Write",
+                        "input": {"file_path": str(drawer_file)}}]}}) + "\n")
+                original_renames = store.load(home)["renames"].copy()
+                store.update(home, lambda x: x["renames"].update(bbb="Phiên ngăn file"))
+                srv.sync.invalidate()
+                try:
+                    check_drawer(browser, url, home, out)
+                    assert opened[-1] == str(drawer_file), opened
+                finally:
+                    session_path.write_bytes(original_session)
+                    store.update(home, lambda x: x.__setitem__("renames", original_renames))
+                    srv.sync.invalidate()
                 check_fullscreen(browser, url, home, out)
                 check_slides(browser, url, decks, opened, out)
                 check_viewer_stale(browser, url, home, srv, out)
