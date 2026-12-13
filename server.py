@@ -35,10 +35,10 @@ class _FolderError(Exception):
 
 def _valid_folder_name(raw) -> str:
     if not isinstance(raw, str):
-        raise _FolderError(400, "Expected name (str)")
+        raise _FolderError(400, "Tên thư mục phải là chuỗi")
     clean = raw.strip()
     if not 1 <= len(clean) <= 60:
-        raise _FolderError(400, "Folder name must be 1 to 60 characters")
+        raise _FolderError(400, "Tên thư mục cần từ 1 đến 60 ký tự")
     return clean
 
 
@@ -51,7 +51,7 @@ def _folder_op(home: Path, body: dict) -> dict:
         def _create(st: dict) -> None:
             key = clean.lower()
             if any(f["name"].lower() == key for f in st["folders"]):
-                raise _FolderError(400, "Folder name already exists")
+                raise _FolderError(400, "Tên thư mục đã tồn tại")
             fid = uuid.uuid4().hex[:8]
             st["folders"].append({"id": fid, "name": clean, "projects": []})
             result["id"] = fid
@@ -62,16 +62,16 @@ def _folder_op(home: Path, body: dict) -> dict:
     if op == "rename":
         fid = body.get("id")
         if not isinstance(fid, str):
-            raise _FolderError(400, "Expected id (str)")
+            raise _FolderError(400, "Mã thư mục phải là chuỗi")
         clean = _valid_folder_name(body.get("name"))
 
         def _rename(st: dict) -> None:
             target = next((f for f in st["folders"] if f["id"] == fid), None)
             if target is None:
-                raise _FolderError(404, "Folder not found")
+                raise _FolderError(404, "Không tìm thấy thư mục")
             key = clean.lower()
             if any(f["id"] != fid and f["name"].lower() == key for f in st["folders"]):
-                raise _FolderError(400, "Folder name already exists")
+                raise _FolderError(400, "Tên thư mục đã tồn tại")
             target["name"] = clean
 
         store.update(home, _rename)
@@ -80,12 +80,12 @@ def _folder_op(home: Path, body: dict) -> dict:
     if op == "delete":
         fid = body.get("id")
         if not isinstance(fid, str):
-            raise _FolderError(400, "Expected id (str)")
+            raise _FolderError(400, "Mã thư mục phải là chuỗi")
 
         def _delete(st: dict) -> None:
             kept = [f for f in st["folders"] if f["id"] != fid]
             if len(kept) == len(st["folders"]):
-                raise _FolderError(404, "Folder not found")
+                raise _FolderError(404, "Không tìm thấy thư mục")
             st["folders"] = kept
 
         store.update(home, _delete)
@@ -95,17 +95,17 @@ def _folder_op(home: Path, body: dict) -> dict:
         proj = body.get("project")
         fid = body.get("folder_id")
         if not isinstance(proj, str) or not proj.strip() or len(proj) > 120:
-            raise _FolderError(400, "Expected project (1 to 120 chars)")
+            raise _FolderError(400, "Tên dự án cần từ 1 đến 120 ký tự")
         proj = proj.strip()
         if "folder_id" not in body or (fid is not None and not isinstance(fid, str)):
-            raise _FolderError(400, "Expected folder_id (str or null)")
+            raise _FolderError(400, "Mã thư mục phải là chuỗi hoặc null")
 
         def _assign(st: dict) -> None:
             target = None
             if fid is not None:
                 target = next((f for f in st["folders"] if f["id"] == fid), None)
                 if target is None:
-                    raise _FolderError(404, "Folder not found")
+                    raise _FolderError(404, "Không tìm thấy thư mục")
             for f in st["folders"]:
                 if proj in f["projects"]:
                     f["projects"] = [p for p in f["projects"] if p != proj]
@@ -115,7 +115,7 @@ def _folder_op(home: Path, body: dict) -> dict:
         store.update(home, _assign)
         return {"ok": True}
 
-    raise _FolderError(400, "Unknown folder op")
+    raise _FolderError(400, "Thao tác thư mục không hợp lệ")
 
 
 def _session_detail(data: dict, sid: str, version: int) -> dict | None:

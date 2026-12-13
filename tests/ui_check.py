@@ -1042,7 +1042,13 @@ def check_folders(browser, url, home, out) -> None:
         replace([{"id": fid, "name": "Công việc", "projects": names + ["Missing project"]}])
         assert folder().locator(".proj").count() == len(names)
         assert page.locator(".ungrouped .proj").count() == 0
-        assert toggle().inner_text().endswith(str(page.evaluate("DATA.length")))
+        assert toggle().locator(".mono").inner_text() == str(page.evaluate("DATA.length"))
+        for filters in ({"tool": "Claude"}, {"from": "9999-01-01"}, {"to": "0001-01-01"}):
+            page.evaluate("filters => { Object.assign(state, {tool:'', from:'', to:''}, filters); render(); }", filters)
+            total = sum(int(n) for n in folder().locator(".proj .n").all_text_contents())
+            assert toggle().locator(".mono").inner_text() == str(total)
+            assert total < page.evaluate("DATA.length")
+        page.evaluate("Object.assign(state, {tool:'', from:'', to:''}); render()")
         assert page.locator(".ungrouped").bounding_box()["height"] >= 36
         folder().locator(".proj").first.drag_to(page.locator(".ungrouped"))
         page.wait_for_selector(".ungrouped .proj")
@@ -1069,17 +1075,27 @@ def check_folders(browser, url, home, out) -> None:
 
         replace([{"id": fid, "name": "Công việc", "projects": []}])
         page.wait_for_selector(".folder:has-text('Trống')")
+        toggle().click()
+        page.wait_for_selector('.folder-toggle[aria-expanded="false"]')
+        collapsed = page.evaluate("localStorage.getItem('hub.folders.collapsed')")
+        moved = page.locator(".ungrouped .proj").first.get_attribute("data-proj")
         move = page.locator(".ungrouped .proj-row").first.get_by_role("button", name="Chuyển vào thư mục")
         move.focus()
         page.keyboard.press("Enter")
         page.wait_for_selector("dialog.folder-dialog[open] select")
+        assert page.locator("dialog .sub").inner_text() == moved
         assert page.locator("dialog select").evaluate("e => e === document.activeElement")
         # arrow keys do not change a select in headless Chromium on macOS
         page.locator("dialog select").select_option(fid)
         page.keyboard.press("Tab")
         page.keyboard.press("Enter")
         page.wait_for_selector(".folder .proj")
+        page.wait_for_function("p => document.activeElement.dataset.move === p", arg=moved)
+        assert toggle().get_attribute("aria-expanded") == "true"
+        assert folder().locator(".proj").get_attribute("data-proj") == moved
+        assert page.evaluate("localStorage.getItem('hub.folders.collapsed')") == collapsed
         folder().get_by_role("button", name="Tùy chọn thư mục").click()
+        assert page.locator("dialog .sub").inner_text() == "Công việc"
         answers.append("X" * 60)
         page.get_by_role("button", name="Đổi tên", exact=True).click()
         page.wait_for_selector(".folder-toggle:has-text('" + "X" * 60 + "')")
@@ -1093,7 +1109,6 @@ def check_folders(browser, url, home, out) -> None:
         toggle().click()
         page.wait_for_selector(".folder .proj")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        page.screenshot(path=f"{out}/folders_mobile.png")
         assert not page.evaluate(CONTRAST)
         assert page.locator("nav button").evaluate_all("bs => bs.every(b => { const r = b.getBoundingClientRect(); return r.width >= 24 && r.height >= 24 })")
         page.screenshot(path=f"{out}/folders_mobile.png")

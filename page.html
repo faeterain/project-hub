@@ -28,7 +28,7 @@ dialog.viewer.fs{margin:0;inset:0;width:100vw;height:100dvh;max-width:none;borde
 @media(hover:none){.viewer.fs .vtop{display:none}.viewer.fs .vhead{position:static;transform:translateY(0)}}
 @media(max-width:760px){.venter{display:none}dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
 #toast{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:min(420px,calc(100vw - 40px))}#toast button{padding:5px 10px;font-size:13px}#toast .toast-close{border-color:transparent;padding:4px 8px;line-height:1}
-.proj-row,.folder-head{display:flex;align-items:center;min-width:0}.proj-row .proj{flex:1;min-width:0;width:0}.move-project,.folder-menu{flex:none;min-width:28px;min-height:28px;padding:2px 6px}.folder{min-width:0}.folder-head{gap:2px}.folder-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;width:0;text-align:left;border:0}.folder-toggle .clip{flex:1;min-width:0}.folder-projects{padding-left:12px}.folder-empty{padding:8px 12px;color:var(--muted)}.ungrouped{min-height:36px}.drop-highlight{background:var(--hover);outline:2px solid #7be39d;outline-offset:-2px;border-radius:8px}.nav-actions{display:flex;gap:4px;margin-top:8px}.nav-actions button{width:auto;flex:1;white-space:nowrap;padding:7px 5px;margin:0;color:var(--muted)}.folder-dialog select{display:block;width:100%;margin:16px 0}.folder-dialog .row-actions{margin-top:16px}
+.proj-row,.folder-head{display:flex;align-items:center;min-width:0}.proj-row .proj{flex:1;min-width:0;width:0}.move-project,.folder-menu{flex:none;min-width:28px;min-height:28px;padding:2px 6px}.move-project,.folder-menu{border-color:transparent;color:var(--faint)}@media(hover:hover){.move-project,.folder-menu{opacity:0}.proj-row:hover .move-project,.proj-row:focus-within .move-project,.folder-head:hover .folder-menu,.folder-head:focus-within .folder-menu{opacity:1}}.folder{min-width:0}.folder-head{gap:2px}.folder-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;width:0;text-align:left;border:0}.folder-toggle .clip{flex:1;min-width:0}.folder-projects{padding-left:12px}.folder-empty{padding:8px 12px;color:var(--muted)}.ungrouped{min-height:36px}.drop-highlight{background:var(--hover);outline:2px solid #7be39d;outline-offset:-2px;border-radius:8px}.nav-actions{display:flex;gap:4px;margin-top:8px}.nav-actions button{width:auto;flex:1;white-space:nowrap;padding:7px 5px;margin:0;color:var(--muted)}.folder-dialog select{display:block;width:100%;margin:16px 0}.folder-dialog .row-actions{margin-top:16px}
 @media(max-width:760px){.folder{display:flex;flex:none;align-items:flex-start}.folder-head{flex:none;max-width:240px;background:var(--panel);border-radius:8px}.folder-toggle{flex:none;width:auto;max-width:200px}.folder-toggle .clip{max-width:136px}.folder-projects,.ungrouped{display:flex;flex:none;align-items:flex-start}.folder-projects{padding-left:12px}.proj-row{flex:none;max-width:240px}.proj-row .proj{width:auto;max-width:204px}.ungrouped{min-width:36px}.nav-actions{flex:none;margin:0;align-items:flex-start}.newgroup{width:auto;flex:none}.nav-actions button{flex:none}.folder-empty{white-space:nowrap}}
 </style>
 </head>
@@ -845,6 +845,7 @@ function dropTarget(target, id){
 async function assignFolder(project, id){
   var current = projectFolder(project);
   if ((current ? current.id : null) === id) return;
+  if (id !== null) openFolders.add(id);
   await change("/api/folder", {op:"assign", project:project, folder_id:id});
 }
 function folderDialog(title, opener){
@@ -871,7 +872,7 @@ function moveProject(project, opener){
   folders.forEach(function(f){ select.append(el("option", {value:f.id, text:f.name})); });
   select.append(el("option", {value:"__new__", text:"Thư mục mới…"}));
   select.value = current ? current.id : "";
-  ui.dlg.append(select);
+  ui.dlg.append(el("div", {class:"sub", text:project}), select);
   var submit = el("button", {text:"Chuyển", on:async function(){
     var id = select.value || null;
     if (id === "__new__") {
@@ -892,6 +893,7 @@ function moveProject(project, opener){
 }
 function folderMenu(folder, opener){
   var ui = folderDialog("Tùy chọn thư mục", opener);
+  ui.dlg.append(el("div", {class:"sub", text:folder.name}));
   ui.actions.append(el("button", {text:"Đổi tên", on:function(){
     var name = prompt("Tên thư mục", folder.name);
     if (name === null || !name.trim()) return;
@@ -907,7 +909,7 @@ function folderMenu(folder, opener){
 }
 function projectRow(p){
   var list = sessions(p);
-  var b = el("button", {class:"proj" + (p === state.project ? " on" : ""), draggable:"true", style:"--c:" + (COLORS[p] || "#888"), "data-proj":p, "aria-current":String(p === state.project)},
+  var b = el("button", {class:"proj" + (p === state.project ? " on" : ""), title:p, draggable:"true", style:"--c:" + (COLORS[p] || "#888"), "data-proj":p, "aria-current":String(p === state.project)},
     el("i"), el("span", {class:"clip", text:p}), el("span", {class:"when", text:list.length ? when(list[0].end) : "Không có phiên"}), el("span", {class:"n mono", text:String(list.length)}));
   b.onclick = function(){ state.project = p; state.open = null; state.q = ""; state.limit = 30; render(); };
   b.ondragstart = function(e){
@@ -936,9 +938,9 @@ function renderNav(){
   folders.forEach(function(f){
     var members = projects.filter(function(p){ return f.projects.includes(p); });
     var open = openFolders.has(f.id) || !collapsedFolders().includes(f.id);
-    var total = DATA.filter(function(s){ return members.includes(s.project); }).length;
+    var total = members.reduce(function(n, p){ return n + sessions(p).length; }, 0);
     var group = el("div", {class:"folder", "data-folder":f.id});
-    var toggle = el("button", {class:"folder-toggle", "data-toggle":f.id, "aria-expanded":String(open)},
+    var toggle = el("button", {class:"folder-toggle", title:f.name, "data-toggle":f.id, "aria-expanded":String(open)},
       el("span", {text:open ? "▾" : "▸", "aria-hidden":"true"}), el("span", {class:"clip", text:f.name}), el("span", {class:"mono", text:String(total)}));
     toggle.onclick = function(){
       openFolders.delete(f.id);
