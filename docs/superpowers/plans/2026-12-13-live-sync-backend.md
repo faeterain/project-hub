@@ -97,6 +97,10 @@
 - [ ] **Step 5: Run all tests, expect pass.** Run `snapshot_real dump after2.json` then `diff baseline.json after2.json`. Expected: no differences, including `minutes`. Any difference: stop and fix before continuing.
 - [ ] **Step 6: Commit** `git add claude_log.py scan.py tests/test_claude_log.py && git commit -m "Add resumable Claude log parser"`.
 
+**Amendments after review (13/12, these override the text above):**
+- The api-request fast skip lives inside `ClaudeLog.feed`, `_TS_RE` is defined in `claude_log.py` and re-imported by `scan.py`. `scan.py` only passes complete lines.
+- Window: once any timestamp has been evicted, a new timestamp older than `window[0]` only updates `min_t` and `max_t` and is not inserted (inserting it counts the same gap twice). Test `test_very_late_timestamp_is_not_double_counted`: 2049 timestamps 120 s apart, then one 60 s after the first, minutes equals the sorted-gap formula (4096).
+
 ### Task 3: Incremental `scan_claude` with per-log state files
 
 **Files:**
@@ -127,6 +131,15 @@
 - [ ] **Step 4: Run all tests, expect pass.** Then `snapshot_real dump after3.json` with an EMPTY `~/.claude/project-hub/logstate` (first run does the full parse and writes state) and `diff baseline.json after3.json`. Expected: no differences. Run the dump a second time: still no differences.
 - [ ] **Step 5: Measure on a copy.** Copy the 324 MB log into a temp home, scan once (full), append one valid `user` record, scan again. Expected: the second scan takes under 50 ms (record both timings in the commit body).
 - [ ] **Step 6: Commit** `git add scan.py tests/test_scan.py && git commit -m "Read only new log bytes with per-log state"`.
+
+**Amendments after review (13/12, these override the text above):**
+- State file name is `<stem>-<sha1(str(path))[:8]>.json` (log stems repeat across project folders).
+- State also keeps `size`, `mtime_ns` and `tail` (sha1 of the last `min(4096, offset)` bytes before `offset`). It is valid only if `head` AND `tail` match, and, when `size` equals the saved size, `mtime_ns` is unchanged. A rewrite in the middle of a log followed by growth stays undetected: mark it `# shortcut:`.
+- Restoring must never raise: `offset` must be an int with `0 <= offset <= size`, and any exception while loading or restoring a state (wrong types, missing keys) means a full parse. Tests add `offset: -1`, `offset: "x"`, `state: []`.
+- The `scan_claude` memo key is `[st_mtime_ns, st_ctime_ns, st_size, st_ino]` plus the session (not float `st_mtime`).
+- State and temp files are written with `tempfile.mkstemp` (two threads may scan at once).
+- Tests add `test_rewrite_past_4096_is_reparsed` (change bytes just before the old end, then append).
+- `snapshot_real dump` gains `--incremental --state-dir DIR`, which calls `parse_claude_incremental` with `store.data_dir` patched to DIR. Step 4 and every real-data check use it, always with `--projects <frozen copy>`.
 
 ### Task 4: Memoize path rules
 
@@ -176,6 +189,17 @@
 - [ ] **Step 6: Live check.** Restart the hub (`python3 hub.py stop` then `python3 hub.py open`). In a loop, `curl` `/api/version` (token from `~/.claude/project-hub/server.json`, header `Host: 127.0.0.1:8765`) every second. Append one harmless line to a scratch copy is NOT enough: use a real running session, or `touch` the `-wal` of `~/.gemini/antigravity/conversation_summaries.db` and confirm `version` rises within about 7 s. Report idle CPU of the hub process (`ps -o %cpu`), expected near 0.
 - [ ] **Step 7: Commit** `git add watch.py server.py hub.py tests/test_watch.py tests/test_server.py && git commit -m "Rebuild on a background thread and expose version and changes"`.
 
+**Amendments after review (13/12, these override the text above):**
+- `invalidate()` only marks the data dirty. `current()`, `changed_since()` and a new `current_version()` rebuild synchronously first when dirty, so a version number never labels old data and a read right after a POST sees the change. `/api/version` uses `current_version()`.
+- One `_build_lock` covers build and publish (version, data, per-session versions, removals change together). No caller holds `server.data_lock` while waiting for a build. `_is_allowed_doc` and `/api/data` use `sync.current()` instead of building themselves. `apply.py` keeps its own scan: cache and state writes are atomic and self-consistent.
+- The version bumps only when the published data differs from the previous build.
+- A forced rebuild runs every `refresh_every=30.0` seconds even with an unchanged signature, because deleted or moved documents change the output without touching any watched file.
+- If `warnings` report a failed source (`Claude:`, `Codex:`, `agy (`), the previous sessions of that tool that are missing now are carried over, not reported as removed.
+- Session ids are not unique (copies of a log in two project folders). Change tracking compares the list of sessions sharing an id. `changed` and `removed` are disjoint: an id keeps only its latest event.
+- `signature` treats a file that disappears during `stat` as missing, and the whole tick (signature included) is inside the error handler so the thread never dies.
+- `store.load` corrupt-file recovery must not race `store.update`: make `_LOCK` an `RLock` and do the load under it (`store.py` is added to this task's files, with a test).
+- `signature` and the memo use `mtime_ns`, size and inode.
+
 ### Task 6: Paginated endpoints
 
 **Files:**
@@ -208,11 +232,14 @@
 
 ---
 
+**Amendments after review (13/12, these override the text above):**
+- `/api/session/<id>` merges `files` and `urls` of all sessions that share the id.
+
 ## Known limits (not tasks)
 
 - Found-file candidates (files named in Bash commands) are re-evaluated only when the log changes, as today. A file created after the log's last line stays unlisted until the log changes or the hub restarts.
 - Codex and agy still read their SQLite rows in full each build (0.02 s now). Moving them behind `listing.py` is the SQLite switch point if the thresholds in spec section 3 are crossed.
-- Profiles `acc2` and `acc3` under `~/.agy-profiles` are not scanned.
+- agy profiles under `~/.agy-profiles` symlink `antigravity-cli/conversation_summaries.db` to the real home, so their sessions are scanned (checked for acc2). Runs sent through `agy.py` are hidden as sub-agents because their preview starts with `[`.
 
 ## Self-review notes
 
