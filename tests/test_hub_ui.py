@@ -152,6 +152,116 @@ class HubUI(unittest.TestCase):
         self.assertEqual(self.js_dialogs, [])
         self.assertEqual(self.page_errors, [])
 
+    def test_folders(self):
+        page, row = self.page, self.row
+        folder_posts = []
+        page.on(
+            "request",
+            lambda r: folder_posts.append(r.post_data_json)
+            if r.method == "POST" and r.url.endswith("/api/folder")
+            else None,
+        )
+
+        # + Thư mục opens a modal dialog with maxlength=60, rejects empty and duplicate
+        page.get_by_text("+ Thư mục", exact=True).click()
+        expect(page.get_by_role("dialog")).to_have_count(1)
+        dlg = page.get_by_role("dialog")
+        inp = dlg.get_by_role("textbox")
+        expect(inp).to_have_attribute("maxlength", "60")
+        expect(inp).to_be_focused()
+        inp.fill("   ")
+        inp.press("Enter")
+        expect(dlg).to_be_visible()
+        expect(dlg.get_by_role("alert")).to_be_visible()
+        self.assertEqual(len(folder_posts), 0)
+
+        inp.fill("Công việc")
+        inp.press("Enter")
+        expect(dlg).to_be_hidden()
+        expect(page.locator(".folder-toggle", has_text="Công việc")).to_be_visible()
+
+        # Duplicate folder name blocked at input without POST
+        before_dup = len(folder_posts)
+        page.get_by_text("+ Thư mục", exact=True).click()
+        expect(dlg).to_be_visible()
+        inp.fill("công việc")
+        inp.press("Enter")
+        expect(dlg).to_be_visible()
+        expect(dlg.get_by_role("alert")).to_be_visible()
+        self.assertEqual(len(folder_posts), before_dup)
+        dlg.get_by_role("button", name="Hủy", exact=True).click()
+        expect(dlg).to_be_hidden()
+
+        # Move project via __new__: create succeeds, assign fails 500 -> retry uses created ID without duplicate create
+        move_btn = page.locator('.proj-row:has([data-proj="C-CodeX"]) .move-project')
+        move_btn.click()
+        fdlg = page.locator("dialog.folder-dialog")
+        expect(fdlg).to_be_visible()
+        fdlg.locator("select").select_option("__new__")
+        expect(page.get_by_role("dialog")).to_have_count(1)
+        finp = fdlg.get_by_role("textbox")
+        expect(finp).to_have_attribute("maxlength", "60")
+        expect(finp).to_be_focused()
+
+        assign_calls = {"n": 0}
+        def handle_folder(route):
+            body = route.request.post_data_json
+            if body.get("op") == "assign":
+                assign_calls["n"] += 1
+                if assign_calls["n"] == 1:
+                    route.fulfill(status=500, content_type="application/json", body=json.dumps({"error": "Lỗi chuyển thư mục"}))
+                    return
+            route.continue_()
+
+        page.route("**/api/folder", handle_folder)
+        before_new = len(folder_posts)
+        finp.fill("Thư mục mới")
+        finp.press("Enter")
+        expect(fdlg).to_be_visible()
+        expect(fdlg.get_by_role("alert")).to_contain_text("Lỗi chuyển thư mục")
+
+        # Retry without duplicating create
+        fdlg.locator('button[type="submit"]').click()
+        expect(fdlg).to_be_hidden()
+        page.unroute("**/api/folder", handle_folder)
+        new_ops = [p["op"] for p in folder_posts[before_new:]]
+        self.assertEqual(new_ops, ["create", "assign", "assign"])
+        self.assertEqual(len([f for f in store.load(self.home)["folders"] if f["name"] == "Thư mục mới"]), 1)
+        expect(page.locator('.folder:has-text("Thư mục mới") [data-proj="C-CodeX"]')).to_be_visible()
+
+        # Folder menu: rename in-place, cancel delete sends no POST, confirm delete keeps project
+        menu_btn = page.locator('.folder:has-text("Thư mục mới") .folder-menu')
+        menu_btn.click()
+        expect(fdlg).to_be_visible()
+        fdlg.get_by_role("button", name="Đổi tên", exact=True).click()
+        expect(page.get_by_role("dialog")).to_have_count(1)
+        rinp = fdlg.get_by_role("textbox")
+        expect(rinp).to_have_attribute("maxlength", "60")
+        expect(rinp).to_have_value("Thư mục mới")
+        rinp.fill("Thư mục sửa")
+        rinp.press("Enter")
+        expect(fdlg).to_be_hidden()
+        expect(page.locator(".folder-toggle", has_text="Thư mục sửa")).to_be_visible()
+
+        page.locator('.folder:has-text("Thư mục sửa") .folder-menu').click()
+        fdlg.get_by_role("button", name="Xóa thư mục", exact=True).click()
+        expect(page.get_by_role("dialog")).to_have_count(1)
+        expect(fdlg).to_contain_text("Không thư mục")
+        before_cancel = len(folder_posts)
+        fdlg.get_by_role("button", name="Hủy", exact=True).click()
+        expect(fdlg).to_be_hidden()
+        self.assertEqual(len(folder_posts), before_cancel)
+        expect(page.locator(".folder-toggle", has_text="Thư mục sửa")).to_be_visible()
+
+        page.locator('.folder:has-text("Thư mục sửa") .folder-menu').click()
+        fdlg.get_by_role("button", name="Xóa thư mục", exact=True).click()
+        fdlg.get_by_role("button", name="Xác nhận xóa", exact=True).click()
+        expect(fdlg).to_be_hidden()
+        expect(page.locator(".folder-toggle", has_text="Thư mục sửa")).to_have_count(0)
+        expect(page.locator('.ungrouped [data-proj="C-CodeX"]')).to_be_visible()
+        self.assertEqual(self.js_dialogs, [])
+        self.assertEqual(self.page_errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

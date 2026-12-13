@@ -970,34 +970,44 @@ function openRegroup(){
   dlg.onclose = function(){ onDialogClose(dlg); dlg.remove(); maybeFlush(); };
   document.body.append(dlg); dlg.showModal(); mountToast();
 }
-function nameDialog(opts){
-  var focus = describeFocus(opts.opener || document.activeElement);
-  var dlg = el("dialog", {"aria-label":opts.title}, el("h2", {text:opts.title}));
+function validateFolderName(name, excludeId, created){
+  if (!name) return "Hãy nhập tên thư mục.";
+  if (name.length > 60) return "Tên thư mục tối đa 60 ký tự.";
+  if (created && created.name === name) return "";
+  if (folders.some(function(f){ return f.id !== excludeId && f.name.toLowerCase() === name.toLowerCase(); })) return "Tên thư mục đã tồn tại.";
+  return "";
+}
+function nameForm(opts){
   var inp = el("input", {type:"text", autofocus:""});
+  if (opts.maxlength) inp.setAttribute("maxlength", String(opts.maxlength));
   inp.value = opts.value || "";
   var errBox = el("div", {role:"alert"});
-  var saveBtn = el("button", {type:"submit", class:"primary", text:"Lưu"});
-  var cancelBtn = el("button", {type:"button", text:"Hủy", on:function(){ dlg.close(); }});
+  var saveBtn = el("button", {type:"submit", class:"primary", text:opts.submitText || "Lưu"});
+  var cancelBtn = el("button", {type:"button", text:opts.cancelText || "Hủy", on:opts.onCancel});
   var form = el("form", {}, el("label", {class:"field"}, el("span", {text:opts.label || "Tên"}), inp), errBox, el("div", {class:"row-actions"}, saveBtn, cancelBtn));
   var busy = false;
   function setError(msg){ errBox.textContent = msg || ""; }
   form.onsubmit = async function(e){
     e.preventDefault();
     if (busy) return;
-    busy = true;
-    saveBtn.disabled = true;
-    setError("");
+    busy = true; saveBtn.disabled = true; setError("");
     try {
       var ok = await opts.save(inp.value.trim(), setError);
-      if (ok && dlg.open) dlg.close();
+      if (ok && opts.onDone) opts.onDone();
     } catch (err) {
       setError(err && err.message ? err.message : "Không thể hoàn tất yêu cầu");
     } finally {
-      busy = false;
-      saveBtn.disabled = false;
+      busy = false; saveBtn.disabled = false;
     }
   };
-  dlg.append(form);
+  return {form:form, inp:inp, setError:setError, focus:function(){ inp.focus(); inp.select(); }};
+}
+function nameDialog(opts){
+  var focus = describeFocus(opts.opener || document.activeElement);
+  var dlg = el("dialog", {"aria-label":opts.title}, el("h2", {text:opts.title}));
+  function close(){ dlg.close(); }
+  var nf = nameForm(Object.assign({}, opts, {onCancel:close, onDone:close}));
+  dlg.append(nf.form);
   dlg.addEventListener("close", function(){
     dlg.remove();
     onDialogClose(dlg);
@@ -1007,8 +1017,7 @@ function nameDialog(opts){
   document.body.append(dlg);
   dlg.showModal();
   mountToast();
-  inp.focus();
-  inp.select();
+  nf.focus();
   return dlg;
 }
 function renameButton(s){
@@ -1090,16 +1099,28 @@ function dropTarget(target, id){
     if (project) assignFolder(project, id);
   };
 }
-async function assignFolder(project, id){
+async function assignFolder(project, id, onError){
   var current = projectFolder(project);
-  if ((current ? current.id : null) === id) return;
+  if ((current ? current.id : null) === id) return {ok:true};
   if (id !== null) openFolders.add(id);
-  await change("/api/folder", {op:"assign", project:project, folder_id:id});
+  return await change("/api/folder", {op:"assign", project:project, folder_id:id}, onError);
 }
 function folderDialog(title, opener){
   var focus = describeFocus(opener), dlg = el("dialog", {class:"folder-dialog", "aria-label":title}, el("h2", {text:title}));
   var actions = el("div", {class:"row-actions"});
   function close(){ dlg.close(); }
+  function setView(heading){
+    dlg.textContent = "";
+    dlg.setAttribute("aria-label", heading);
+    dlg.append(el("h2", {text:heading}));
+    for (var i = 1; i < arguments.length; i++) if (arguments[i]) dlg.append(arguments[i]);
+  }
+  function showName(opts){
+    var nf = nameForm(Object.assign({}, opts, {onCancel:opts.onCancel || close, onDone:close}));
+    setView(opts.title, nf.form);
+    nf.focus();
+    return nf;
+  }
   dlg.addEventListener("close", function(){
     dlg.remove();
     onDialogClose(dlg);
@@ -1109,31 +1130,47 @@ function folderDialog(title, opener){
   document.body.append(dlg);
   dlg.showModal();
   mountToast();
-  return {dlg:dlg, actions:actions, close:close, finish:function(){
+  return {dlg:dlg, actions:actions, close:close, clearFocus:function(){ focus = null; }, setView:setView, showName:showName, finish:function(){
     actions.append(el("button", {text:"Đóng", on:close}));
     dlg.append(actions);
   }};
 }
 function moveProject(project, opener){
-  var ui = folderDialog("Chuyển vào thư mục", opener), current = projectFolder(project);
+  var ui = folderDialog("Chuyển vào thư mục", opener), current = projectFolder(project), created = null;
   var select = el("select", {"aria-label":"Thư mục"}, el("option", {value:"", text:"Không thư mục"}));
   folders.forEach(function(f){ select.append(el("option", {value:f.id, text:f.name})); });
   select.append(el("option", {value:"__new__", text:"Thư mục mới…"}));
   select.value = current ? current.id : "";
-  ui.dlg.append(el("div", {class:"sub", text:project}), select);
+  var errBox = el("div", {role:"alert"});
+  ui.dlg.append(el("div", {class:"sub", text:project}), select, errBox);
+  select.onchange = function(){
+    if (select.value !== "__new__") return;
+    ui.showName({title:"Tạo thư mục mới", label:"Tên thư mục mới", maxlength:60, submitText:"Chuyển", save:async function(name, setError){
+      var invalid = validateFolderName(name, null, created);
+      if (invalid) { setError(invalid); return false; }
+      var id = created && created.name === name ? created.id : null;
+      if (!id) {
+        var msg = "";
+        var res = await change("/api/folder", {op:"create", name:name}, function(err){ msg = err.message; });
+        if (!res) { setError(msg || "Không tạo được thư mục"); return false; }
+        id = res.id;
+        created = {id:id, name:name};
+      }
+      var assignErr = "";
+      var assigned = await assignFolder(project, id, function(err){ assignErr = err.message; });
+      if (!assigned) { setError(assignErr || "Không chuyển được vào thư mục"); return false; }
+      return true;
+    }});
+  };
   var submit = el("button", {text:"Chuyển", on:async function(){
+    errBox.textContent = "";
     var id = select.value || null;
-    if (id === "__new__") {
-      var name = (prompt("Tên thư mục mới") || "").trim();
-      if (!name) return;
-      submit.disabled = true;
-      var result = await change("/api/folder", {op:"create", name:name});
-      submit.disabled = false;
-      if (!result) return;
-      id = result.id;
-    }
-    ui.close();
-    await assignFolder(project, id);
+    submit.disabled = true;
+    var assignErr = "";
+    var assigned = await assignFolder(project, id, function(err){ assignErr = err.message; });
+    submit.disabled = false;
+    if (assigned) ui.close();
+    else errBox.textContent = assignErr || "Không chuyển được vào thư mục";
   }});
   ui.actions.append(submit);
   ui.finish();
@@ -1143,16 +1180,37 @@ function folderMenu(folder, opener){
   var ui = folderDialog("Tùy chọn thư mục", opener);
   ui.dlg.append(el("div", {class:"sub", text:folder.name}));
   ui.actions.append(el("button", {text:"Đổi tên", on:function(){
-    var name = prompt("Tên thư mục", folder.name);
-    if (name === null || !name.trim()) return;
-    ui.close();
-    change("/api/folder", {op:"rename", id:folder.id, name:name.trim()});
+    ui.showName({title:"Đổi tên thư mục", label:"Tên thư mục", maxlength:60, value:folder.name, save:async function(name, setError){
+      var invalid = validateFolderName(name, folder.id, null);
+      if (invalid) { setError(invalid); return false; }
+      if (name === folder.name) return true;
+      var msg = "";
+      var res = await change("/api/folder", {op:"rename", id:folder.id, name:name}, function(err){ msg = err.message; });
+      if (!res) { setError(msg || "Không đổi tên được thư mục"); return false; }
+      return true;
+    }});
   }}), el("button", {text:"Xóa thư mục", on:function(){
-    if (!confirm("Xóa thư mục “" + folder.name + "”?")) return;
-    ui.close();
-    change("/api/folder", {op:"delete", id:folder.id}).then(function(result){
-      if (result) nav.querySelector(".newfolder").focus();
-    });
+    var errBox = el("div", {role:"alert"});
+    var confirmBtn = el("button", {class:"primary", text:"Xác nhận xóa", on:async function(){
+      confirmBtn.disabled = true; errBox.textContent = "";
+      var msg = "";
+      var res = await change("/api/folder", {op:"delete", id:folder.id}, function(err){ msg = err.message; });
+      confirmBtn.disabled = false;
+      if (res) {
+        ui.clearFocus();
+        ui.close();
+        var nf = nav.querySelector(".newfolder");
+        if (nf) nf.focus();
+      } else {
+        errBox.textContent = msg || "Không xóa được thư mục";
+      }
+    }});
+    var cancelBtn = el("button", {type:"button", text:"Hủy", on:ui.close});
+    ui.setView("Xóa thư mục",
+      el("p", {text:"Xóa thư mục “" + folder.name + "”? Các project trong thư mục này sẽ chuyển về Không thư mục."}),
+      errBox,
+      el("div", {class:"row-actions"}, confirmBtn, cancelBtn));
+    cancelBtn.focus();
   }}));
   ui.finish();
   ui.actions.querySelector("button").focus();
@@ -1224,9 +1282,17 @@ function renderNav(){
       return true;
     }});
   }});
-  nav.append(el("div", {class:"nav-actions"},
-    newProj,
-    el("button", {class:"newfolder", text:"+ Thư mục", on:function(){ var n = (prompt("Tên thư mục mới") || "").trim(); if (n) change("/api/folder", {op:"create", name:n}); }})));
+  var newFolder = el("button", {class:"newfolder", text:"+ Thư mục", on:function(){
+    nameDialog({title:"Tạo thư mục mới", label:"Tên thư mục", maxlength:60, value:"", opener:newFolder, save:async function(name, setError){
+      var invalid = validateFolderName(name, null, null);
+      if (invalid) { setError(invalid); return false; }
+      var msg = "";
+      var res = await change("/api/folder", {op:"create", name:name}, function(err){ msg = err.message; });
+      if (!res) { setError(msg || "Không tạo được thư mục"); return false; }
+      return true;
+    }});
+  }});
+  nav.append(el("div", {class:"nav-actions"}, newProj, newFolder));
 }
 
 function render(preserve){

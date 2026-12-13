@@ -1039,8 +1039,9 @@ def check_folders(browser, url, home, out) -> None:
         replace([])
         first = page.locator(".proj").first.get_attribute("data-proj")
         names = page.evaluate("projects.slice()")
-        answers.append("Công việc")
         page.get_by_role("button", name="+ Thư mục", exact=True).click()
+        page.locator("dialog input").fill("Công việc")
+        page.locator("dialog input").press("Enter")
         page.wait_for_selector(".folder-toggle:has-text('Công việc')")
         fid = folder().get_attribute("data-folder")
         page.locator(".ungrouped .proj").first.drag_to(folder())
@@ -1130,8 +1131,9 @@ def check_folders(browser, url, home, out) -> None:
         assert page.evaluate("localStorage.getItem('hub.folders.collapsed')") == collapsed
         folder().get_by_role("button", name="Tùy chọn thư mục").click()
         assert page.locator("dialog .sub").inner_text() == "Công việc"
-        answers.append("X" * 60)
         page.get_by_role("button", name="Đổi tên", exact=True).click()
+        page.locator("dialog input").fill("X" * 60)
+        page.locator("dialog input").press("Enter")
         page.wait_for_selector(".folder-toggle:has-text('" + "X" * 60 + "')")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert not page.evaluate(CONTRAST)
@@ -1146,14 +1148,14 @@ def check_folders(browser, url, home, out) -> None:
         assert not page.evaluate(CONTRAST)
         assert page.locator("nav button").evaluate_all("bs => bs.every(b => { const r = b.getBoundingClientRect(); return r.width >= 24 && r.height >= 24 })")
         page.screenshot(path=f"{out}/folders_mobile.png")
-        for answer in (None, ""):
+        for confirm in (False, True):
             folder().get_by_role("button", name="Tùy chọn thư mục").click()
-            answers.append(answer)
             page.get_by_role("button", name="Xóa thư mục", exact=True).press("Enter")
-            if answer is None:
+            if not confirm:
+                page.get_by_role("button", name="Hủy", exact=True).click()
                 assert folder().count() == 1
-                page.get_by_role("button", name="Đóng", exact=True).click()
             else:
+                page.get_by_role("button", name="Xác nhận xóa", exact=True).click()
                 page.wait_for_selector(".folder", state="detached")
                 page.wait_for_selector(".newfolder:focus")
         assert page.locator(".ungrouped .proj").count() == len(names)
@@ -1167,8 +1169,8 @@ def check_folders(browser, url, home, out) -> None:
         assert not page.locator("nav img").count()
         page.locator(".ungrouped .move-project").first.click()
         page.locator("dialog select").select_option("__new__")
-        answers.append("Thư mục từ bàn phím")
-        page.get_by_role("button", name="Chuyển", exact=True).click()
+        page.locator("dialog input").fill("Thư mục từ bàn phím")
+        page.locator("dialog input").press("Enter")
         page.wait_for_selector(".folder-toggle:has-text('Thư mục từ bàn phím')")
         page.locator(".folder").last.locator(".proj").wait_for()
         assert len(store.load(home)["folders"]) == 2
