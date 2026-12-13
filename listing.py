@@ -1,0 +1,190 @@
+from datetime import datetime
+
+_SUMMARY_DEFAULTS = {
+    "id": "",
+    "tool": "",
+    "sub": False,
+    "parent": "",
+    "title": "",
+    "project": "",
+    "start": "",
+    "end": "",
+    "minutes": 0,
+    "tokens": 0,
+    "turns": 0,
+    "model": "",
+    "last": "",
+    "brief_tokens": 0,
+    "full_tokens": 0,
+}
+
+
+def _day(ts: str) -> str:
+    # Match JS day() on empty or invalid timestamps
+    if not ts:
+        return "NaN-aN-aN"
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return "NaN-aN-aN"
+    if dt.tzinfo is not None:
+        dt = dt.astimezone()
+    return dt.strftime("%Y-%m-%d")
+
+
+def _in_range(start: str, end: str, frm: str, to: str) -> bool:
+    return (not frm or _day(end) >= frm) and (not to or _day(start) <= to)
+
+
+def _visible(s: dict, frm: str, to: str, tool: str) -> bool:
+    if tool and s.get("tool") != tool:
+        return False
+    return _in_range(s.get("start", ""), s.get("end", ""), frm, to)
+
+
+def _parse_offset(cursor: str) -> int:
+    if isinstance(cursor, str) and cursor.isascii() and cursor.isdecimal():
+        return int(cursor)
+    return 0
+
+
+def _clamp_limit(limit: int) -> int:
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        return 50
+    return max(1, min(200, n))
+
+
+def _paginate(items: list[dict], limit: int, cursor: str) -> dict:
+    step = _clamp_limit(limit)
+    offset = _parse_offset(cursor)
+    total = len(items)
+    page = items[offset : offset + step]
+    next_cursor = str(offset + step) if offset + step < total else None
+    return {"items": page, "next_cursor": next_cursor, "total": total}
+
+
+def _collect(
+    sessions: list[dict],
+    key: str,
+    id_key: str,
+    *,
+    q: str,
+    q_fields: tuple[str, ...],
+    limit: int,
+    cursor: str,
+    accept,
+) -> dict:
+    seen: set[str] = set()
+    deduped: list[dict] = []
+    for s in sessions:
+        title = s.get("title", "")
+        for item in s.get(key) or ():
+            ident = item.get(id_key, "")
+            if ident in seen or not accept(s, item):
+                continue
+            seen.add(ident)
+            deduped.append({**item, "session": title})
+
+    # Dedupe during traversal before sorting to match page.html collect()
+    deduped.sort(key=lambda x: x.get("at", ""), reverse=True)
+
+    if q:
+        ql = q.lower()
+        deduped = [
+            item
+            for item in deduped
+            if ql in " ".join(item.get(f) or "" for f in q_fields).lower()
+        ]
+
+    return _paginate(deduped, limit, cursor)
+
+
+def session_summary(s: dict) -> dict:
+    """Return session metadata with file and URL counts instead of full lists."""
+    out = {k: s.get(k, default) for k, default in _SUMMARY_DEFAULTS.items()}
+    out["n_files"] = len(s.get("files") or ())
+    out["n_urls"] = len(s.get("urls") or ())
+    return out
+
+
+def list_sessions(
+    data: dict,
+    project: str | None = None,
+    limit: int = 50,
+    cursor: str = "",
+) -> dict:
+    """Return paginated session summaries sorted newest end first."""
+    sessions = [
+        s
+        for s in data.get("sessions") or ()
+        if not project or s.get("project") == project
+    ]
+    sessions.sort(key=lambda s: s.get("end", ""), reverse=True)
+    return _paginate([session_summary(s) for s in sessions], limit, cursor)
+
+
+def list_files(
+    data: dict,
+    project: str | None = None,
+    *,
+    drafts: bool = False,
+    frm: str = "",
+    to: str = "",
+    tool: str = "",
+    q: str = "",
+    limit: int = 50,
+    cursor: str = "",
+) -> dict:
+    """Return paginated deduplicated files matching page.html collect() rules."""
+    sessions = [s for s in data.get("sessions") or () if _visible(s, frm, to, tool)]
+
+    def accept(_s: dict, f: dict) -> bool:
+        if project and f.get("project") != project:
+            return False
+        if not drafts and f.get("draft"):
+            return False
+        if project and f.get("at") and not _in_range(f["at"], f["at"], frm, to):
+            return False
+        return True
+
+    return _collect(
+        sessions,
+        "files",
+        "path",
+        q=q,
+        q_fields=("short", "session"),
+        limit=limit,
+        cursor=cursor,
+        accept=accept,
+    )
+
+
+def list_urls(
+    data: dict,
+    project: str | None = None,
+    *,
+    frm: str = "",
+    to: str = "",
+    tool: str = "",
+    q: str = "",
+    limit: int = 50,
+    cursor: str = "",
+) -> dict:
+    """Return paginated deduplicated URLs matching page.html projectLinks() rules."""
+    sessions = [
+        s
+        for s in data.get("sessions") or ()
+        if (not project or s.get("project") == project) and _visible(s, frm, to, tool)
+    ]
+    return _collect(
+        sessions,
+        "urls",
+        "url",
+        q=q,
+        q_fields=("url", "session"),
+        limit=limit,
+        cursor=cursor,
+        accept=lambda _s, _u: True,
+    )
