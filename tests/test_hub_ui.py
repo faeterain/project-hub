@@ -262,6 +262,97 @@ class HubUI(unittest.TestCase):
         self.assertEqual(self.js_dialogs, [])
         self.assertEqual(self.page_errors, [])
 
+    def test_feedback(self):
+        # Disable clipboard before page load on a fresh page
+        p2 = self.context.new_page()
+        js_dialogs, page_errors = [], []
+        p2.on("pageerror", lambda e: page_errors.append(str(e)))
+        p2.on("dialog", lambda d: (js_dialogs.append(f"{d.type}: {d.message}"), d.dismiss()))
+        p2.add_init_script("Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true}); window.HUB_POLL_MS = 300;")
+        p2.goto(self.url)
+        p2.locator("nav button.proj", has_text="C-CodeX").click()
+        row = p2.locator('tr.s[data-id="aaa"]')
+        expect(row).to_be_visible()
+
+        # Copy resume command with clipboard missing -> modal dialog with preselected readonly input
+        p2.get_by_text("Chép lệnh mở lại", exact=True).first.click()
+        ro = p2.locator("dialog [readonly]")
+        expect(ro).to_have_value("claude --resume aaa")
+        self.assertEqual(
+            ro.evaluate("el => el.value.slice(el.selectionStart, el.selectionEnd)"),
+            "claude --resume aaa",
+        )
+        p2.locator("dialog").get_by_role("button", name="Đóng", exact=True).click()
+        expect(p2.locator("dialog")).to_have_count(0)
+
+        # Copy document path with clipboard missing -> readonly dialog
+        row.press("Enter")
+        p2.locator('tr.d button[title="Chép đường dẫn"]').first.click()
+        expect(p2.locator("dialog [readonly]")).to_have_value(re.compile(r"plan\.md$"))
+        p2.locator("dialog").get_by_role("button", name="Đóng", exact=True).click()
+
+        # Copy link with clipboard missing -> readonly dialog
+        p2.get_by_role("tab", name=re.compile(r"^Link")).click()
+        p2.locator("#results .item button", has_text="Chép").first.click()
+        expect(p2.locator("dialog [readonly]")).to_have_value(re.compile(r"^https?://"))
+        p2.locator("dialog").get_by_role("button", name="Đóng", exact=True).click()
+        p2.get_by_role("tab", name="Tổng quan", exact=True).click()
+
+        # Copy inside an already-open dialog uses inline readonly input (stays 1 dialog)
+        p2.get_by_text("Gom nhóm lại bằng agent", exact=True).click()
+        expect(p2.get_by_role("dialog")).to_have_count(1)
+        p2.get_by_role("dialog").get_by_role("button", name="Chép lệnh", exact=True).click()
+        expect(p2.get_by_role("dialog")).to_have_count(1)
+        expect(p2.locator("dialog [readonly]")).to_have_value(re.compile(r"^/project-hub gom"))
+        p2.get_by_role("dialog").get_by_role("button", name="Đóng", exact=True).click()
+
+        # Open-in-app failure keeps viewer open with document intact and inline alert
+        p2.route("**/api/open", lambda r: r.fulfill(status=500, content_type="application/json", body=json.dumps({"error": "Không mở được"})))
+        p2.locator("tr.d .doc-name").first.click()
+        expect(p2.locator("dialog.viewer iframe")).to_be_visible()
+        p2.locator("dialog.viewer").get_by_role("button", name="Mở bằng app", exact=True).click()
+        expect(p2.locator("dialog.viewer")).to_be_visible()
+        expect(p2.locator("dialog.viewer iframe")).to_be_visible()
+        expect(p2.locator("dialog.viewer [role=alert]")).to_contain_text("Không mở được")
+        p2.locator("dialog.viewer").get_by_role("button", name="Đóng", exact=True).click()
+        p2.unroute("**/api/open")
+
+        # API 500 error notice with close button is independent of sync toast
+        p2.route("**/api/pin", lambda r: r.fulfill(status=500, content_type="application/json", body=json.dumps({"error": "Lỗi máy chủ"})))
+        store.update(self.home, lambda st: st["renames"].__setitem__("bbb", "Sync đồng thời"))
+        self.srv.sync.invalidate()
+        expect(p2.locator("#toast")).to_be_visible()
+        p2.locator("tr.d button.pin[aria-pressed]").first.click()
+        err_toast = p2.locator("#error-toast[role=alert]")
+        expect(err_toast).to_be_visible()
+        expect(err_toast).to_contain_text("Lỗi máy chủ")
+        expect(p2.locator("#toast")).to_be_visible()
+        err_toast.get_by_role("button").click()
+        expect(err_toast).to_have_count(0)
+        expect(p2.locator("#toast")).to_be_visible()
+        p2.unroute("**/api/pin")
+        p2.close()
+
+        # Rapid copy keeps button width and cancels previous timer
+        page, row = self.page, self.row
+        page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: {writeText: () => Promise.resolve()}, configurable: true})")
+        btn = page.locator(".resume button.primary")
+        w0 = btn.bounding_box()["width"]
+        btn.click()
+        expect(btn).to_have_text("Đã chép")
+        self.assertGreaterEqual(btn.bounding_box()["width"], w0)
+        page.wait_for_timeout(700)
+        btn.click()
+        expect(btn).to_have_text("Đã chép")
+        page.wait_for_timeout(700)
+        self.assertEqual(btn.inner_text(), "Đã chép")
+        expect(btn).to_have_text("Chép lệnh mở lại")
+
+        self.assertEqual(js_dialogs, [])
+        self.assertEqual(page_errors, [])
+        self.assertEqual(self.js_dialogs, [])
+        self.assertEqual(self.page_errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
