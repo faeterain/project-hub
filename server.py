@@ -7,13 +7,14 @@ import shutil
 import stat
 import subprocess
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import apply
 import build
 import preview
 import scan
 import store
+import watch
 
 _PAGE_PATH = Path(__file__).resolve().parent / "page.html"
 
@@ -29,6 +30,7 @@ class _HubServer(ThreadingHTTPServer):
         self.to_png = to_png
         self.last_data: dict | None = None
         self.data_lock = threading.Lock()
+        self.sync = watch.SyncState(home)
         self.tickets: dict[str, Path] = {}
         self.tickets_lock = threading.Lock()
         super().__init__(server_address, RequestHandlerClass)
@@ -105,11 +107,23 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/ping":
             self._send_json(200, {"app": "project-hub"})
             return
+        if path == "/api/version":
+            self._send_json(200, {"version": self.server.sync.current_version()})
+            return
+        if path == "/api/changes":
+            qs = parse_qs(urlsplit(self.path).query)
+            try:
+                since = int(qs.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            self._send_json(200, self.server.sync.changed_since(since))
+            return
         if path == "/api/data":
-            data = build.build_data(self.server.home)
+            version, data = self.server.sync.current()
+            payload = {**data, "version": version}
             with self.server.data_lock:
-                self.server.last_data = data
-            self._send_json(200, data)
+                self.server.last_data = payload
+            self._send_json(200, payload)
             return
         if path == "/api/apply-preview":
             st = store.load(self.server.home)
@@ -125,11 +139,14 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def _is_allowed_doc(self, fp: str) -> bool:
-        with self.server.data_lock:
-            data = self.server.last_data
-            if data is None:
-                data = build.build_data(self.server.home)
-                self.server.last_data = data
+        sync = getattr(self.server, "sync", None)
+        if sync is not None:
+            _, data = sync.current()
+        else:
+            with self.server.data_lock:
+                data = self.server.last_data
+        if data is None:
+            return False
         allowed = {
             f["path"]
             for s in data.get("sessions", [])
@@ -205,6 +222,7 @@ class _Handler(BaseHTTPRequestHandler):
                     pins.append(entry)
                 st["pins"] = pins
             store.update(home, _pin)
+            self.server.sync.invalidate()
             self._send_json(200, {"ok": True})
             return
 
@@ -214,6 +232,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Expected id (str) and title (str)"})
                 return
             store.update(home, lambda st: st["renames"].__setitem__(sid, title))
+            self.server.sync.invalidate()
             self._send_json(200, {"ok": True})
             return
 
@@ -226,6 +245,7 @@ class _Handler(BaseHTTPRequestHandler):
                 st["choices"][sid] = proj
                 st["moves"][sid] = proj
             store.update(home, _move)
+            self.server.sync.invalidate()
             self._send_json(200, {"ok": True})
             return
 
@@ -236,6 +256,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             clean = name.strip()
             store.update(home, lambda st: st["projects"].append(clean) if clean not in st["projects"] else None)
+            self.server.sync.invalidate()
             self._send_json(200, {"ok": True})
             return
 
@@ -250,6 +271,7 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     st["doc_state"][fp] = state
             store.update(home, _doc)
+            self.server.sync.invalidate()
             self._send_json(200, {"ok": True})
             return
 
@@ -303,7 +325,11 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/apply":
-            self._send_json(200, apply.apply_pending(home))
+            try:
+                result = apply.apply_pending(home)
+            finally:
+                self.server.sync.invalidate()
+            self._send_json(200, result)
             return
 
         self._send_json(404, {"error": "Not found"})

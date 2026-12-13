@@ -70,10 +70,12 @@ def _cmd_serve(home: Path, port: int) -> int:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump({"pid": os.getpid(), "port": srv.server_address[1], "token": token}, f)
     try:
+        srv.sync.start()
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        srv.sync.stop()
         srv.server_close()
         if srv_file.exists():
             try:

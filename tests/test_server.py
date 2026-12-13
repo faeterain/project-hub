@@ -7,6 +7,7 @@ import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import hub
 import server
@@ -124,6 +125,67 @@ class ServerTests(unittest.TestCase):
         res = json.loads(buf3.getvalue())
         self.assertEqual(res, {"changed": 1, "kept": 1})
         self.assertEqual(store.load(self.home)["choices"]["bbb"], "Web / Dojo")
+
+    def test_version_requires_token(self):
+        self.assertEqual(self.get("/api/version", token=None)[0], 403)
+        self.assertEqual(self.get("/api/changes?since=0", token=None)[0], 403)
+        status, body = self.get("/api/version")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body["version"], int)
+        self.assertGreaterEqual(body["version"], 1)
+
+    def test_data_includes_version(self):
+        status, data = self.get("/api/data")
+        self.assertEqual(status, 200)
+        self.assertIn("version", data)
+        self.assertEqual(data["version"], self.get("/api/version")[1]["version"])
+
+    def test_pin_bumps_version(self):
+        v1 = self.get("/api/version")[1]["version"]
+        doc_path = next(s for s in self.get("/api/data")[1]["sessions"] if s["id"] == "aaa")["files"][0]["path"]
+        self.assertEqual(self.post("/api/pin", {"project": "C-CodeX", "path": doc_path, "on": True})[0], 200)
+        v2 = self.get("/api/version")[1]["version"]
+        self.assertGreater(v2, v1)
+        self.assertEqual(self.get("/api/data")[1]["pins"], [{"project": "C-CodeX", "path": doc_path}])
+
+    def test_changes_endpoint_shape(self):
+        v1 = self.get("/api/version")[1]["version"]
+        status, empty = self.get(f"/api/changes?since={v1}")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(empty.keys()), {"version", "changed", "removed"})
+        self.assertEqual((empty["version"], empty["changed"], empty["removed"]), (v1, [], []))
+
+        self.assertEqual(self.post("/api/rename", {"id": "aaa", "title": "Renamed"})[0], 200)
+        status, diff = self.get(f"/api/changes?since={v1}")
+        self.assertEqual(status, 200)
+        self.assertGreater(diff["version"], v1)
+        self.assertEqual(diff["changed"], ["aaa"])
+        self.assertEqual(diff["removed"], [])
+
+    def test_cmd_serve_starts_and_stops_sync(self):
+        events: list[str] = []
+
+        class FakeSync:
+            def start(self):
+                events.append("start")
+
+            def stop(self):
+                events.append("stop")
+
+        class FakeServer:
+            server_address = ("127.0.0.1", 18765)
+            sync = FakeSync()
+
+            def serve_forever(self):
+                events.append("serve")
+
+            def server_close(self):
+                events.append("close")
+
+        with mock.patch.object(server, "make_server", return_value=FakeServer()):
+            rc = hub._cmd_serve(self.home, 18765)
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["start", "serve", "stop", "close"])
 
 
 if __name__ == "__main__":

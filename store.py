@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import threading
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 
 
 def data_dir(home: Path) -> Path:
@@ -27,26 +27,27 @@ def _empty() -> dict:
 
 def load(home: Path) -> dict:
     """Load store data.json, renaming corrupt JSON to data.json.broken."""
-    path = data_dir(home) / "data.json"
-    if not path.exists():
-        return _empty()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("data.json must be a JSON object")
-    except (ValueError, UnicodeDecodeError):
-        broken = path.with_name("data.json.broken")
-        if broken.exists():
-            broken = path.with_name("data.json.broken." + uuid.uuid4().hex)
-        os.rename(path, broken)
-        return _empty()
+    with _LOCK:
+        path = data_dir(home) / "data.json"
+        if not path.exists():
+            return _empty()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("data.json must be a JSON object")
+        except (ValueError, UnicodeDecodeError):
+            broken = path.with_name("data.json.broken")
+            if broken.exists():
+                broken = path.with_name("data.json.broken." + uuid.uuid4().hex)
+            os.rename(path, broken)
+            return _empty()
 
-    out = _empty()
-    for k, default in out.items():
-        val = raw.get(k)
-        if isinstance(val, type(default)):
-            out[k] = val
-    return out
+        out = _empty()
+        for k, default in out.items():
+            val = raw.get(k)
+            if isinstance(val, type(default)):
+                out[k] = val
+        return out
 
 
 def update(home: Path, change: Callable[[dict], None]) -> dict:
