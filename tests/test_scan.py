@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -56,3 +57,26 @@ class ClaudeScan(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveWal(unittest.TestCase):
+    def test_open_ro_sees_uncheckpointed_wal_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "live.sqlite"
+            w = sqlite3.connect(db)
+            w.execute("pragma journal_mode=wal")
+            w.execute("pragma wal_autocheckpoint=0")  # keep new rows only in the -wal, like Codex and agy
+            w.execute("create table t(x)")
+            w.commit()
+            w.execute("insert into t values (1)")
+            w.commit()
+            try:
+                con = scan.open_ro(db)
+                self.assertEqual(con.execute("select count(*) from t").fetchone()[0], 1)
+                con.close()
+                stale = sqlite3.connect(f"file:{db}?immutable=1", uri=True)  # the old behaviour, for contrast
+                with self.assertRaises(sqlite3.OperationalError):
+                    stale.execute("select count(*) from t").fetchone()
+                stale.close()
+            finally:
+                w.close()

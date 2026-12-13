@@ -2,7 +2,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 
 import rules
 import scan
@@ -23,7 +22,7 @@ def tree_groups(home: Path) -> dict[str, str]:
     db = state_db_path(home)
     if not db.exists():
         return {}
-    con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+    con = scan.open_ro(db)
     try:
         rows = con.execute("SELECT value FROM ItemTable WHERE key='Anthropic.claude-code'").fetchall()
     finally:

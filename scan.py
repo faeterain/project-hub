@@ -192,10 +192,21 @@ def scan_claude(home: Path, cache: dict) -> list[dict]:
     return sessions
 
 
+def open_ro(path: Path) -> sqlite3.Connection:
+    """Open a live SQLite file read-only so committed WAL frames are visible (immutable=1 ignores the -wal)."""
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+        con.execute("select 1 from sqlite_master limit 1")  # fails here, not later, if the -shm cannot be used
+        return con
+    except sqlite3.OperationalError:
+        # shortcut: checkpointed data only, but never locks; used when the -shm file is unavailable
+        return sqlite3.connect(f"file:{path}?immutable=1", uri=True)
+
+
 def _query_sqlite(path: Path, sql: str) -> list[tuple]:
     if not path.exists():
         return []
-    con = sqlite3.connect(f"file:{path}?immutable=1", uri=True)
+    con = open_ro(path)
     try:
         return con.execute(sql).fetchall()
     finally:
