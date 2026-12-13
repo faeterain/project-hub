@@ -26,6 +26,12 @@ html,body{margin:0;height:100%;background:#121211}
 <body>
 <div id="deck" tabindex="0" aria-label="Các slide"></div>
 <script type="module">
+document.addEventListener("keydown", function(e){
+  if (e.key === "Escape") {
+    e.preventDefault();
+    parent.postMessage({hubKey: "Escape"}, "*");
+  }
+});
 const say = state => parent.postMessage({pptx: state}, "*");
 try {
   const {PptxViewer, RECOMMENDED_ZIP_LIMITS} = await import("./pptx-renderer.js");

@@ -18,7 +18,14 @@
  th:nth-child(n+3),tr.s td:nth-child(n+3){display:none}}.draft-toggle{display:flex;align-items:center;gap:6px;color:var(--faint);font-size:13px;margin:0 0 12px}.item .act{flex-wrap:wrap;justify-content:flex-end}.heat{overflow-x:auto}@media(max-width:760px){.item{grid-template-columns:minmax(0,1fr)}.item .act{grid-column:1;grid-row:auto;justify-content:flex-start}.tabs button{padding:8px}.resume{padding:16px}}
 .doc-name{border:0;padding:0;font-weight:500;flex:0 1 auto;min-width:0;text-align:left}.doc-name:hover{background:transparent;text-decoration:underline;text-underline-offset:3px}.doc.old .doc-name{color:var(--muted)}
 dialog.viewer{width:min(1040px,96vw);max-width:none;height:92vh;max-height:none;padding:0;overflow:hidden}dialog.viewer[open]{display:flex;flex-direction:column}.vhead{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}.vhead>div{flex:1;min-width:0}.vhead button{flex:none}.vbody{flex:1;min-height:0;display:grid;place-items:center}.vbody iframe{width:100%;height:100%;border:0;background:#fff}.vbody img{max-width:100%;max-height:100%;object-fit:contain}.vbody p{margin:0;padding:20px;text-align:center}.vnote{margin:0;padding:6px 16px;border-bottom:1px solid var(--line)}.item .doc-name{justify-self:start;max-width:100%}
-@media(max-width:760px){dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
+.vtop,.vexit{display:none}
+dialog.viewer.fs{margin:0;inset:0;width:100vw;height:100dvh;max-width:none;border:0;border-radius:0}
+.viewer.fs .vhead{position:absolute;top:0;left:0;right:0;z-index:3;background:var(--panel);transform:translateY(-100%);transition:transform .18s}
+.viewer.fs .vtop{display:block;position:absolute;top:0;left:0;right:0;height:16px;z-index:2}
+.viewer.fs .vtop:hover~.vhead,.viewer.fs.fs-armed .vhead:hover,.viewer.fs .vhead:focus-within{transform:translateY(0)}
+.viewer.fs .vexit{display:block}.viewer.fs .venter{display:none}
+@media(hover:none){.viewer.fs .vhead{transform:translateY(0)}}
+@media(max-width:760px){.venter{display:none}dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
 #toast{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:min(420px,calc(100vw - 40px))}#toast button{padding:5px 10px;font-size:13px}#toast .toast-close{border-color:transparent;padding:4px 8px;line-height:1}
 </style>
 </head>
@@ -192,6 +199,8 @@ function showToast(text, actions, kind){
   box.append(el("button", {class:"toast-close", "aria-label":"Đóng thông báo", title:"Đóng thông báo", text:"×", on:function(){
     if (kind === "hub") hubDismissed = true;
     hideToast(kind);
+    var close = document.querySelector("dialog.viewer[open] .vhead button:last-child");
+    if (close) close.focus({preventScroll:true});
   }}));
   (document.querySelector("dialog[open]") || document.body).append(box);
 }
@@ -380,9 +389,57 @@ function openViewer(f){
   var close = el("button", {text:"Đóng", on:function(){ dlg.close(); }});
   var dlg = el("dialog", {class:"viewer", "aria-label":name},
     el("div", {class:"vhead"}, el("div", {}, el("h2", {class:"clip", text:name}), el("div", {class:"sub clip", text:f.short})),
-      el("button", {text:"Mở bằng app", on:openInApp}), close),
+      el("button", {text:"Mở bằng app", on:openInApp}),
+      el("button", {class:"venter", text:"Toàn màn hình", on:enterFs}),
+      el("button", {class:"vexit", text:"X", "aria-label":"Thoát toàn màn hình", on:exitFs}), close),
     body);
   var timer, onMessage, stampTimer, viewSeq = 0, loadedStamp = null, stampBusy = false, loading = false;
+  dlg.prepend(el("div", {class:"vtop", "aria-hidden":"true"}));
+  var fsLeftAt = -Infinity;
+  function enterFs(){
+    dlg.classList.remove("fs-armed");
+    dlg.classList.add("fs");
+    if (document.fullscreenEnabled && dlg.requestFullscreen) {
+      try { Promise.resolve(dlg.requestFullscreen()).catch(function(){}); } catch (e) {}
+    }
+    dlg.tabIndex = -1;
+    dlg.focus({preventScroll:true});
+  }
+  function exitFs(){
+    dlg.classList.remove("fs", "fs-armed");
+    if (document.fullscreenElement === dlg) {
+      try { Promise.resolve(document.exitFullscreen()).catch(function(){}); } catch (e) {}
+    }
+  }
+  function fullscreenChanged(){
+    if (!document.fullscreenElement && dlg.classList.contains("fs")) {
+      dlg.classList.remove("fs", "fs-armed");
+      fsLeftAt = performance.now();
+    }
+  }
+  function escapeStep(){
+    // The file drawer will take priority when it is added
+    if (dlg.classList.contains("fs")) { exitFs(); return true; }
+    return false;
+  }
+  dlg.addEventListener("pointermove", function(){
+    if (dlg.classList.contains("fs")) dlg.classList.add("fs-armed");
+  });
+  dlg.addEventListener("keydown", function(e){
+    if (e.key !== "Escape") return;
+    if (escapeStep()) e.preventDefault();
+    else fsLeftAt = -Infinity;
+  });
+  dlg.addEventListener("cancel", function(e){
+    if (escapeStep() || performance.now() - fsLeftAt < 150) e.preventDefault();
+  });
+  function onFrameKey(e){
+    var frame = body.querySelector("iframe");
+    if (!dlg.open || !frame || e.source !== frame.contentWindow || !e.data || e.data.hubKey !== "Escape") return;
+    if (!escapeStep()) dlg.close();
+  }
+  document.addEventListener("fullscreenchange", fullscreenChanged);
+  addEventListener("message", onFrameKey);
   var notifiedStamps = new Set();
   async function fileStamp(){
     try { return await api("/api/file-stamp?path=" + encodeURIComponent(f.path), undefined, 10000); }
@@ -390,7 +447,7 @@ function openViewer(f){
   }
   function stampKey(s){ return s ? s.mtime_ns + ":" + s.size : null; }
   async function checkStamp(){
-    if (!dlg.open || loading || stampBusy || syncStopped) return;
+    if (!dlg.open || document.hidden || loading || stampBusy || syncStopped) return;
     stampBusy = true;
     var seq = viewSeq;
     try {
@@ -406,6 +463,7 @@ function openViewer(f){
     stopWaiting();
     dlg.querySelectorAll(".vnote").forEach(function(n){ n.remove(); });
     hideToast("doc");
+    close.focus({preventScroll:true});
     load(false);
   }
   function stopWaiting(){ clearTimeout(timer); removeEventListener("message", onMessage); }
@@ -424,7 +482,8 @@ function openViewer(f){
       if (!dlg.open || seq !== viewSeq) return;
       loadedStamp = stamp;
       var frame = {src:r.url, title:name};
-      // Keep document scripts isolated
+      // A PDF viewer does not start inside a sandboxed frame
+      // Every other kind stays isolated
       if (r.kind !== "pdf") frame.sandbox = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
       var view = r.kind === "image" ? el("img", {src:r.url, alt:name}) : el("iframe", frame);
       body.textContent = "";
@@ -448,7 +507,17 @@ function openViewer(f){
     addEventListener("message", onMessage);
     timer = setTimeout(useFallback, 20000);
   }
-  dlg.onclose = function(){ ++viewSeq; clearInterval(stampTimer); stopWaiting(); onDialogClose(dlg); dlg.remove(); maybeFlush(); };
+  dlg.onclose = function(){
+    exitFs();
+    document.removeEventListener("fullscreenchange", fullscreenChanged);
+    removeEventListener("message", onFrameKey);
+    ++viewSeq;
+    clearInterval(stampTimer);
+    stopWaiting();
+    onDialogClose(dlg);
+    dlg.remove();
+    maybeFlush();
+  };
   document.body.append(dlg); dlg.showModal(); mountToast(); close.focus();
   load(false);
   stampTimer = setInterval(checkStamp, POLL_MS);

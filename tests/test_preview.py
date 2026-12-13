@@ -49,6 +49,36 @@ class MarkdownImageTests(unittest.TestCase):
             self.assertEqual((stage / "img/0.png").read_bytes(), b"PNG")
 
 
+class RenderedPreviewTests(unittest.TestCase):
+    def test_rendered_markdown_forwards_escape(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "doc.md"
+            src.write_text("# Tài liệu", encoding="utf-8")
+            rendered = preview._render_markdown_html(src)
+            self.assertIn('document.addEventListener("keydown"', rendered)
+            self.assertIn('e.key === "Escape"', rendered)
+            self.assertIn('e.preventDefault()', rendered)
+            self.assertIn('parent.postMessage({hubKey: "Escape"}, "*")', rendered)
+
+    def test_rendered_text_forwards_escape(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "doc.csv"
+            src.write_text("<script>Escape</script>", encoding="utf-8")
+            rendered = preview._render_text_html(src)
+            self.assertIn('&lt;script&gt;Escape&lt;/script&gt;', rendered)
+            self.assertIn('parent.postMessage({hubKey: "Escape"}, "*")', rendered)
+
+    def test_renderer_version_changes_cache_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            src = home / "doc.md"
+            src.write_text("# Tài liệu", encoding="utf-8")
+            first, _, _ = preview.build_preview(home, str(src))
+            with mock.patch.object(preview, "RENDERER_VERSION", "next"):
+                second, _, _ = preview.build_preview(home, str(src))
+            self.assertNotEqual(first, second)
+
+
 class PreviewTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

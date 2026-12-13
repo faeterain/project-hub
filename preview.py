@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote
 
 import store
 
+RENDERER_VERSION = "fullscreen-1"
 MAX_FILE_BYTES = 50 * 1024 * 1024
 SUBPROCESS_TIMEOUT = 40
 MAX_PNG_WORKERS = 8
@@ -68,6 +69,16 @@ _DOC_CSS = (
     "th{background:#1c1c1a}"
     "blockquote{margin:1em 0;padding-left:14px;border-left:3px solid #3a3a36;color:#c8c6be}"
     "img{max-width:100%;height:auto}"
+)
+
+
+_ESCAPE_JS = (
+    'document.addEventListener("keydown", function(e){\n'
+    '  if (e.key === "Escape") {\n'
+    '    e.preventDefault();\n'
+    '    parent.postMessage({hubKey: "Escape"}, "*");\n'
+    '  }\n'
+    '});\n'
 )
 
 
@@ -164,7 +175,7 @@ def _render_markdown_html(src_path: Path, stage_dir: Path | None = None) -> str:
         "</head>\n<body>\n"
         "<main id=\"doc\" class=\"doc\"></main>\n"
         f"<script>{_markdown_it_js()}</script>\n"
-        "<script>\n(function(){\n"
+        f"<script>\n{_ESCAPE_JS}(function(){{\n"
         f"  const src = {escaped_json};\n"
         "  const md = window.markdownit({ html: false, linkify: true });\n"
         "  const orig = md.renderer.rules.link_open || function(t, i, o, e, s) { return s.renderToken(t, i, o); };\n"
@@ -194,6 +205,7 @@ def _render_text_html(src_path: Path) -> str:
         f"<style>{_DOC_CSS}</style>\n"
         "</head>\n<body>\n"
         f"<main class=\"doc\"><pre>{html.escape(text)}</pre></main>\n"
+        f"<script>{_ESCAPE_JS}</script>\n"
         "</body>\n</html>\n"
     )
 
@@ -293,7 +305,7 @@ def build_preview(home: Path, fp: str, quicklook=None, to_png=None, fallback=Fal
     if st.st_size > MAX_FILE_BYTES:
         raise FileTooLargeError(fp)
 
-    raw_key = f"{fp}|{st.st_mtime_ns}|{st.st_size}|{kind}".encode("utf-8")
+    raw_key = f"{fp}|{st.st_mtime_ns}|{st.st_size}|{kind}|{RENDERER_VERSION}".encode("utf-8")
     key = hashlib.sha256(raw_key).hexdigest()[:32]
     preview_root = store.data_dir(home) / "preview"
     cache_dir = preview_root / key

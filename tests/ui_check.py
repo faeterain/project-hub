@@ -124,6 +124,98 @@ def check_slides(browser, url, decks, opened, out) -> None:
     print("slides ok")
 
 
+def check_fullscreen(browser, url, home, out) -> None:
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+
+    def open_doc(name):
+        page.evaluate("""name => {
+            const f = DATA.flatMap(s => s.files || []).find(f => f.path.endsWith('/' + name));
+            if (!f) throw new Error('Missing listed document');
+            openViewer(f);
+        }""", name)
+        page.wait_for_selector("dialog.viewer iframe")
+
+    def enter():
+        page.get_by_role("button", name="Toàn màn hình", exact=True).click()
+        page.wait_for_selector("dialog.viewer.fs[open]")
+        page.wait_for_function("""() => {
+            const d = document.querySelector('dialog.viewer');
+            const b = d.getBoundingClientRect();
+            return b.x === 0 && b.y === 0 && b.width === innerWidth && b.height === innerHeight &&
+                d.querySelector('.vbody').getBoundingClientRect().top === 0 &&
+                d.querySelector('.vhead').getBoundingClientRect().bottom <= 0;
+        }""")
+
+    def left():
+        page.wait_for_selector("dialog.viewer[open]:not(.fs)")
+        page.wait_for_function("document.fullscreenElement === null")
+
+    try:
+        page.goto(url)
+        page.wait_for_selector("nav button")
+        open_doc("plan.md")
+        page.frame_locator("dialog.viewer iframe").locator("h1").wait_for()
+        enter()
+        page.mouse.move(100, 5)
+        page.wait_for_function("document.querySelector('.vhead').getBoundingClientRect().top === 0")
+        assert page.get_by_role("button", name="Thoát toàn màn hình", exact=True).is_visible()
+        page.screenshot(path=f"{out}/viewer_fullscreen.png")
+        page.keyboard.press("Escape")
+        left()
+        page.keyboard.press("Escape")
+        page.wait_for_selector("dialog.viewer", state="detached")
+
+        open_doc("plan.md")
+        enter()
+        page.mouse.move(100, 5)
+        page.get_by_role("button", name="Thoát toàn màn hình", exact=True).click()
+        left()
+        enter()
+        page.frame_locator("dialog.viewer iframe").locator("h1").click()
+        page.keyboard.press("Escape")
+        left()
+        page.keyboard.press("Escape")
+        page.wait_for_selector("dialog.viewer", state="detached")
+
+        # Messages from other windows cannot control the viewer
+        open_doc("deck.pptx")
+        page.frame_locator("dialog.viewer iframe").get_by_text("Slide một").first.wait_for(timeout=15000)
+        src = page.locator("dialog.viewer iframe").get_attribute("src")
+        enter()
+        page.evaluate("""() => new Promise(resolve => {
+            function received(e) {
+                if (e.source !== window || !e.data || e.data.hubKey !== 'Escape') return;
+                removeEventListener('message', received);
+                resolve();
+            }
+            addEventListener('message', received);
+            postMessage({hubKey: 'Escape'}, '*');
+        })""")
+        assert page.locator("dialog.viewer.fs[open]").count() == 1
+        page.mouse.move(100, 5)
+        page.get_by_role("button", name="Thoát toàn màn hình", exact=True).click()
+        left()
+        assert page.locator("dialog.viewer iframe").get_attribute("src") == src
+        page.get_by_role("button", name="Đóng", exact=True).click()
+        page.wait_for_selector("dialog.viewer", state="detached")
+
+        # The CSS path works without the browser API
+        page.evaluate("Object.defineProperty(document, 'fullscreenEnabled', {value: false, configurable: true})")
+        open_doc("plan.md")
+        enter()
+        assert page.evaluate("document.fullscreenElement === null")
+        page.keyboard.press("Escape")
+        left()
+        page.keyboard.press("Escape")
+        page.wait_for_selector("dialog.viewer", state="detached")
+        assert not errors, errors
+    finally:
+        page.close()
+    print("fullscreen ok")
+
+
 def check_viewer_stale(browser, url, home, srv, out) -> None:
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     errors, stamps = [], []
@@ -168,6 +260,7 @@ def check_viewer_stale(browser, url, home, srv, out) -> None:
         assert not page.evaluate(CONTRAST), "low contrast in document toast"
         page.screenshot(path=f"{out}/viewer_stale.png")
         page.locator("#toast button[aria-label='Đóng thông báo']").click()
+        assert page.get_by_role("button", name="Đóng", exact=True).evaluate("e => e === document.activeElement")
         tick()
         assert page.locator("#toast:has-text('Tài liệu đã đổi')").count() == 0, "dismissed stamp repeated"
         plan.write_text("# Bản mới tiếp theo\n", encoding="utf-8")
@@ -175,12 +268,15 @@ def check_viewer_stale(browser, url, home, srv, out) -> None:
         page.wait_for_selector("#toast:has-text('Tài liệu đã đổi')")
         page.locator("#toast button:has-text('Tải lại')").click()
         frame.locator("h1", has_text="Bản mới tiếp theo").wait_for()
+        assert page.get_by_role("button", name="Đóng", exact=True).evaluate("e => e === document.activeElement")
         assert page.locator("dialog.viewer iframe").get_attribute("src") != src
 
         # Failed stamp requests stay silent
         page.route("**/api/file-stamp?*", lambda r: r.fulfill(status=500, json={"error": "test"}))
+        plan.write_text("# Thay đổi khi lỗi dấu thời gian\n", encoding="utf-8")
         tick()
         assert page.locator("#toast:has-text('Tài liệu đã đổi')").count() == 0
+        assert not errors, errors
         page.unroute("**/api/file-stamp?*")
 
         # An older preview reply cannot replace a newer reload
@@ -762,6 +858,7 @@ def main(out: str) -> None:
                     print(name, "| errors:", errors, "| alerts:", alerts, "| external:", external, "| overflow:", over, "| low contrast:", low)
                     assert not (errors or alerts or external or low) and over <= 0
                     page.close()
+                check_fullscreen(browser, url, home, out)
                 check_slides(browser, url, decks, opened, out)
                 check_viewer_stale(browser, url, home, srv, out)
                 check_sync(browser, url, home, srv, out)
