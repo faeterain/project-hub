@@ -1,3 +1,4 @@
+import json
 import tempfile
 import threading
 import unittest
@@ -82,6 +83,20 @@ class StoreLockTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(store.load(self.home)["projects"], ["Saved"])
         self.assertTrue(any(f.read_text(encoding="utf-8") == "{corrupt" for f in path.parent.glob("data.json.broken*")))
+
+    def test_load_old_store_has_empty_folders(self):
+        path = store.data_dir(self.home) / "data.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "projects": ["Alpha"],
+            "choices": {},
+            "renames": {},
+            "moves": {},
+            "pins": [],
+            "doc_state": {},
+        }), encoding="utf-8")
+        loaded = store.load(self.home)
+        self.assertEqual(loaded["folders"], [])
 
 
 if __name__ == "__main__":

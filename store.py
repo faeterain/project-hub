@@ -22,6 +22,7 @@ def _empty() -> dict:
         "moves": {},
         "pins": [],
         "doc_state": {},
+        "folders": [],
     }
 
 

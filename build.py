@@ -171,6 +171,7 @@ def build_data(home: Path) -> dict:
         "projects": projects,
         "sessions": sessions,
         "pins": st["pins"],
+        "folders": st["folders"],
         "pending": len(renames) + len(moves),
         "warnings": warnings,
     }

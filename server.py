@@ -8,6 +8,7 @@ import stat
 import subprocess
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
+import uuid
 
 import apply
 import build
@@ -23,6 +24,96 @@ _PAGE_PATH = Path(__file__).resolve().parent / "page.html"
 def _qs_first(qs: dict[str, list[str]], key: str, default: str = "") -> str:
     vals = qs.get(key)
     return vals[0] if vals else default
+
+
+class _FolderError(Exception):
+    def __init__(self, code: int, error: str):
+        self.code = code
+        self.error = error
+
+
+def _valid_folder_name(raw) -> str:
+    if not isinstance(raw, str):
+        raise _FolderError(400, "Expected name (str)")
+    clean = raw.strip()
+    if not 1 <= len(clean) <= 60:
+        raise _FolderError(400, "Folder name must be 1 to 60 characters")
+    return clean
+
+
+def _folder_op(home: Path, body: dict) -> dict:
+    op = body.get("op")
+    if op == "create":
+        clean = _valid_folder_name(body.get("name"))
+        result: dict = {}
+
+        def _create(st: dict) -> None:
+            key = clean.lower()
+            if any(f["name"].lower() == key for f in st["folders"]):
+                raise _FolderError(400, "Folder name already exists")
+            fid = uuid.uuid4().hex[:8]
+            st["folders"].append({"id": fid, "name": clean, "projects": []})
+            result["id"] = fid
+
+        store.update(home, _create)
+        return result
+
+    if op == "rename":
+        fid = body.get("id")
+        if not isinstance(fid, str):
+            raise _FolderError(400, "Expected id (str)")
+        clean = _valid_folder_name(body.get("name"))
+
+        def _rename(st: dict) -> None:
+            target = next((f for f in st["folders"] if f["id"] == fid), None)
+            if target is None:
+                raise _FolderError(404, "Folder not found")
+            key = clean.lower()
+            if any(f["id"] != fid and f["name"].lower() == key for f in st["folders"]):
+                raise _FolderError(400, "Folder name already exists")
+            target["name"] = clean
+
+        store.update(home, _rename)
+        return {"ok": True}
+
+    if op == "delete":
+        fid = body.get("id")
+        if not isinstance(fid, str):
+            raise _FolderError(400, "Expected id (str)")
+
+        def _delete(st: dict) -> None:
+            kept = [f for f in st["folders"] if f["id"] != fid]
+            if len(kept) == len(st["folders"]):
+                raise _FolderError(404, "Folder not found")
+            st["folders"] = kept
+
+        store.update(home, _delete)
+        return {"ok": True}
+
+    if op == "assign":
+        proj = body.get("project")
+        fid = body.get("folder_id")
+        if not isinstance(proj, str) or not proj.strip() or len(proj) > 120:
+            raise _FolderError(400, "Expected project (1 to 120 chars)")
+        if fid is not None and not isinstance(fid, str):
+            raise _FolderError(400, "Expected folder_id (str or null)")
+
+        def _assign(st: dict) -> None:
+            target = None
+            if fid is not None:
+                target = next((f for f in st["folders"] if f["id"] == fid), None)
+                if target is None:
+                    raise _FolderError(404, "Folder not found")
+            for f in st["folders"]:
+                if proj in f["projects"]:
+                    f["projects"] = [p for p in f["projects"] if p != proj]
+            if target is not None:
+                target["projects"].append(proj)
+
+        store.update(home, _assign)
+        return {"ok": True}
+
+    raise _FolderError(400, "Unknown folder op")
 
 
 def _session_detail(data: dict, sid: str, version: int) -> dict | None:
@@ -346,6 +437,16 @@ class _Handler(BaseHTTPRequestHandler):
             store.update(home, lambda st: st["projects"].append(clean) if clean not in st["projects"] else None)
             self.server.sync.invalidate()
             self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/folder":
+            try:
+                res = _folder_op(home, body)
+            except _FolderError as e:
+                self._send_json(e.code, {"error": e.error})
+                return
+            self.server.sync.invalidate()
+            self._send_json(200, res)
             return
 
         if path == "/api/doc-state":

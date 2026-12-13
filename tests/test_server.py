@@ -378,6 +378,137 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(links["items"][0]["url"], "https://github.com/obra/superpowers")
         self.assertEqual(links["items"][0]["session_id"], "aaa")
 
+    def test_data_contains_folders(self):
+        st, data = self.get("/api/data")
+        self.assertEqual(st, 200)
+        self.assertEqual(data["folders"], [])
+        st_c, created = self.post("/api/folder", {"op": "create", "name": "Work"})
+        self.assertEqual(st_c, 200)
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": created["id"]})[0], 200)
+        st2, data2 = self.get("/api/data")
+        self.assertEqual(st2, 200)
+        self.assertEqual(data2["folders"], [{"id": created["id"], "name": "Work", "projects": ["C-CodeX"]}])
+
+    def test_folder_create_rename_delete(self):
+        st, created = self.post("/api/folder", {"op": "create", "name": "  Work  "})
+        self.assertEqual(st, 200)
+        fid = created["id"]
+        self.assertIsInstance(fid, str)
+        self.assertEqual(len(fid), 8)
+        self.assertEqual(self.get("/api/data")[1]["folders"], [{"id": fid, "name": "Work", "projects": []}])
+
+        st_ren, ren = self.post("/api/folder", {"op": "rename", "id": fid, "name": "  Office  "})
+        self.assertEqual((st_ren, ren), (200, {"ok": True}))
+        self.assertEqual(self.get("/api/data")[1]["folders"], [{"id": fid, "name": "Office", "projects": []}])
+
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": fid})[0], 200)
+        st_del, d = self.post("/api/folder", {"op": "delete", "id": fid})
+        self.assertEqual((st_del, d), (200, {"ok": True}))
+        data = self.get("/api/data")[1]
+        self.assertEqual(data["folders"], [])
+        self.assertIn("C-CodeX", data["projects"])
+
+    def test_folder_assign_moves_between_folders(self):
+        f1 = self.post("/api/folder", {"op": "create", "name": "One"})[1]["id"]
+        f2 = self.post("/api/folder", {"op": "create", "name": "Two"})[1]["id"]
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": f1}), (200, {"ok": True}))
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": f2}), (200, {"ok": True}))
+        folders = self.get("/api/data")[1]["folders"]
+        self.assertEqual(next(f for f in folders if f["id"] == f1)["projects"], [])
+        self.assertEqual(next(f for f in folders if f["id"] == f2)["projects"], ["C-CodeX"])
+
+    def test_folder_assign_null_removes_membership(self):
+        f1 = self.post("/api/folder", {"op": "create", "name": "One"})[1]["id"]
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": f1})[0], 200)
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": None}), (200, {"ok": True}))
+        folders = self.get("/api/data")[1]["folders"]
+        self.assertEqual(next(f for f in folders if f["id"] == f1)["projects"], [])
+
+    def test_folder_duplicate_name_rejected(self):
+        self.assertEqual(self.post("/api/folder", {"op": "create", "name": "Alpha"})[0], 200)
+        self.assertEqual(self.post("/api/folder", {"op": "create", "name": "alpha"})[0], 400)
+        self.assertEqual(self.post("/api/folder", {"op": "create", "name": "  ALPHA  "})[0], 400)
+        self.assertEqual(len(self.get("/api/data")[1]["folders"]), 1)
+
+    def test_folder_unknown_id_404(self):
+        f1 = self.post("/api/folder", {"op": "create", "name": "Keep"})[1]["id"]
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": f1})[0], 200)
+        self.assertEqual(self.post("/api/folder", {"op": "rename", "id": "missing", "name": "New"})[0], 404)
+        self.assertEqual(self.post("/api/folder", {"op": "delete", "id": "missing"})[0], 404)
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": "missing"})[0], 404)
+        folders = self.get("/api/data")[1]["folders"]
+        self.assertEqual(folders, [{"id": f1, "name": "Keep", "projects": ["C-CodeX"]}])
+
+    def test_folder_rename_validation(self):
+        f1 = self.post("/api/folder", {"op": "create", "name": "Alpha"})[1]["id"]
+        self.post("/api/folder", {"op": "create", "name": "Beta"})
+        for bad in ("", "   ", "a" * 61, "beta", "BETA"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.post("/api/folder", {"op": "rename", "id": f1, "name": bad})[0], 400)
+        self.assertEqual(self.post("/api/folder", {"op": "rename", "id": f1, "name": "alpha"}), (200, {"ok": True}))
+        folders = self.get("/api/data")[1]["folders"]
+        self.assertEqual(next(f for f in folders if f["id"] == f1)["name"], "alpha")
+
+    def test_folder_bad_types_400(self):
+        f1 = self.post("/api/folder", {"op": "create", "name": "Alpha"})[1]["id"]
+        bad_bodies = [
+            [],
+            "str",
+            {},
+            {"op": "bogus"},
+            {"op": 123},
+            {"op": "create"},
+            {"op": "create", "name": 123},
+            {"op": "create", "name": ""},
+            {"op": "create", "name": "   "},
+            {"op": "create", "name": "a" * 61},
+            {"op": "rename", "id": 123, "name": "Ok"},
+            {"op": "rename", "id": f1, "name": 123},
+            {"op": "delete", "id": None},
+            {"op": "delete", "id": 99},
+            {"op": "assign", "project": 123, "folder_id": f1},
+            {"op": "assign", "project": "", "folder_id": f1},
+            {"op": "assign", "project": "   ", "folder_id": f1},
+            {"op": "assign", "project": "x" * 121, "folder_id": f1},
+            {"op": "assign", "project": "C-CodeX", "folder_id": 123},
+        ]
+        for body in bad_bodies:
+            with self.subTest(body=body):
+                self.assertEqual(self.post("/api/folder", body)[0], 400)
+
+    def test_folder_ops_bump_version(self):
+        v1 = self.get("/api/version")[1]["version"]
+        with mock.patch.object(self.srv.sync, "invalidate", wraps=self.srv.sync.invalidate) as inv:
+            self.assertEqual(self.post("/api/folder", {"op": "create", "name": ""})[0], 400)
+            self.assertEqual(self.post("/api/folder", {"op": "delete", "id": "nope"})[0], 404)
+            self.assertEqual(inv.call_count, 0)
+            self.assertEqual(self.get("/api/version")[1]["version"], v1)
+
+            st, created = self.post("/api/folder", {"op": "create", "name": "One"})
+            self.assertEqual(st, 200)
+            v2 = self.get("/api/version")[1]["version"]
+            self.assertGreater(v2, v1)
+
+            self.assertEqual(self.post("/api/folder", {"op": "create", "name": "one"})[0], 400)
+            self.assertEqual(inv.call_count, 1)
+            self.assertEqual(self.get("/api/version")[1]["version"], v2)
+
+        self.assertEqual(self.post("/api/folder", {"op": "rename", "id": created["id"], "name": "Two"})[0], 200)
+        v3 = self.get("/api/version")[1]["version"]
+        self.assertGreater(v3, v2)
+
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": created["id"]})[0], 200)
+        v4 = self.get("/api/version")[1]["version"]
+        self.assertGreater(v4, v3)
+
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": None})[0], 200)
+        v5 = self.get("/api/version")[1]["version"]
+        self.assertGreater(v5, v4)
+
+        self.assertEqual(self.post("/api/folder", {"op": "delete", "id": created["id"]})[0], 200)
+        v6 = self.get("/api/version")[1]["version"]
+        self.assertGreater(v6, v5)
+
 
 if __name__ == "__main__":
     unittest.main()
