@@ -4,7 +4,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-import server, store
+import build, server, store
 from tests.fake_home import make_home
 
 CONTRAST = """() => {
@@ -124,6 +124,448 @@ def check_slides(browser, url, decks, opened, out) -> None:
     print("slides ok")
 
 
+def check_sync(browser, url, home, srv, out) -> None:
+    page = browser.new_page(viewport={"width": 1280, "height": 500})
+    errors, alerts, external, loads = [], [], [], []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("dialog", lambda d: (alerts.append(d.message), d.dismiss()))
+    page.on("request", lambda r: None if r.url.startswith((url, "blob:", "data:")) else external.append(r.url))
+    page.on("load", lambda: loads.append(1))
+    page.add_init_script("window.HUB_POLL_MS = 300")
+    page.goto(url)
+    page.wait_for_selector("nav button")
+    page.click("nav button:has-text('C-CodeX')")
+    page.wait_for_selector("tr.s")
+    page.mouse.move(5, 5)
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+
+    def rename(sid, title):
+        store.update(home, lambda x: x["renames"].__setitem__(sid, title))
+        srv.sync.invalidate()
+
+    def wait_polls(n=2):
+        for _ in range(n):
+            with page.expect_response(lambda r: r.url.endswith("/api/version"), timeout=5000):
+                pass
+
+    # (0) render/collect helpers are synchronous, only expanded row uses getSessionFiles promise
+    sync_api = page.evaluate("""() => {
+        const pf = projectFiles(true);
+        const pl = projectLinks();
+        const col = collect(DATA, 'files', 'path', state.project);
+        let pcEl = false;
+        try { pcEl = pinnedCard() instanceof HTMLElement; } catch (e) {}
+        const r = render();
+        return {
+            pfArr: Array.isArray(pf),
+            plArr: Array.isArray(pl),
+            colArr: Array.isArray(col),
+            pcEl: pcEl,
+            renderUndef: r === undefined,
+            noRenderSeq: typeof renderSeq === 'undefined',
+            gsfPromise: typeof getSessionFiles(DATA[0]).then === 'function',
+            gsuPromise: typeof getSessionUrls(DATA[0]).then === 'function',
+        };
+    }""")
+    assert all(sync_api.values()), f"sync API contract failed: {sync_api}"
+    delayed_ok = page.evaluate("""() => new Promise(resolve => {
+        const orig = window.getSessionFiles;
+        let done;
+        window.getSessionFiles = s => new Promise(r => { done = () => r(s.files || []); });
+        state.open = 'aaa';
+        render();
+        const tbl = document.querySelector('main table');
+        const hadDetail = document.querySelectorAll('tr.d').length === 1;
+        const hadDocsBefore = document.querySelectorAll('tr.d .doc').length;
+        if (done) done();
+        setTimeout(() => {
+            const sameTbl = document.querySelector('main table') === tbl;
+            const docsAfter = document.querySelectorAll('tr.d .doc').length;
+            window.getSessionFiles = orig;
+            state.open = null;
+            render();
+            resolve({hadDetail, hadDocsBefore, sameTbl, docsAfter});
+        }, 30);
+    })""")
+    assert delayed_ok["hadDetail"] and delayed_ok["hadDocsBefore"] == 0 and delayed_ok["sameTbl"] and delayed_ok["docsAfter"] > 0, delayed_ok
+    page.mouse.move(5, 5)
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+
+    # (a) idle update appears without reload or toast
+    loads_before = len(loads)
+    rename("bbb", "Sync idle title")
+    page.wait_for_selector("text=Sync idle title", timeout=5000)
+    assert len(loads) == loads_before, "idle sync reloaded the page"
+    assert page.locator("#toast").count() == 0, "idle sync showed a toast"
+
+    # (b) expanded session delays apply and keeps scroll, search, and same expanded row
+    page.fill("input[type=search]", "Cập nhật")
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+    page.click("tr.s >> nth=0")
+    page.wait_for_selector("tr.d")
+    page.mouse.move(5, 5)
+    page.evaluate("window.scrollTo(0, 120)")
+    sy = page.evaluate("window.scrollY")
+    assert sy > 0, f"page did not scroll: {sy}"
+    assert EVIL in page.locator("tr.s[aria-expanded=true]").inner_text(), "unexpected expanded row"
+    rename("aaa", "Sync expanded title")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    low = page.evaluate(CONTRAST)
+    assert not low, f"low contrast with toast on page: {low}"
+    # hub toast must not rebuild when another version arrives while reading
+    page.locator("#toast button.primary").focus()
+    page.evaluate("window.__toastBtn = document.querySelector('#toast button.primary')")
+    rename("aaa", "Sync expanded v2")
+    page.wait_for_function("pendingData && pendingData.sessions.some(s => s.title === 'Sync expanded v2')", timeout=5000)
+    same_toast = page.evaluate("document.querySelector('#toast button.primary') === window.__toastBtn && document.activeElement === window.__toastBtn")
+    assert same_toast, "hub toast rebuilt on new version while reading"
+    assert page.locator("text=Sync expanded v2").count() == 0, "applied while session was expanded"
+    assert page.locator("tr.d").count() == 1, "expanded row collapsed on sync"
+    assert EVIL in page.locator("tr.s[aria-expanded=true]").inner_text(), "expanded row changed while reading"
+    assert page.evaluate("window.scrollY") == sy, "scrollY changed while reading"
+    assert page.locator("input[type=search]").input_value() == "Cập nhật", "search value changed"
+    page.locator("#toast button:has-text('Cập nhật')").click()
+    page.wait_for_selector("text=Sync expanded v2", timeout=5000)
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+    assert page.locator("tr.d").count() == 1, "expanded row collapsed on apply"
+    assert "Sync expanded v2" in page.locator("tr.s[aria-expanded=true]").inner_text(), "different row expanded after apply"
+    assert page.evaluate("window.scrollY") == sy, "scrollY changed on apply"
+    assert page.locator("input[type=search]").input_value() == "Cập nhật", "search value changed on apply"
+    # close button hides toast and it stays hidden on subsequent ticks
+    rename("aaa", "Sync closed toast")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    page.locator("#toast button[aria-label='Đóng thông báo']").click()
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+    wait_polls(2)
+    assert page.locator("#toast").count() == 0, "closed hub toast re-showed on tick"
+    page.mouse.move(5, 5)
+    page.locator("tr.s >> nth=0").dispatch_event("click")
+    page.wait_for_selector("tr.d", state="detached", timeout=5000)
+    page.wait_for_selector("text=Sync closed toast", timeout=5000)
+    page.fill("input[type=search]", "")
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+    page.mouse.move(5, 5)
+    page.evaluate("window.scrollTo(0, 0)")
+
+    # (1) not stuck in reading when expanded row is hidden by search, moved, or removed by sync
+    page.click("tr.s >> nth=0")
+    page.wait_for_selector("tr.d")
+    page.fill("input[type=search]", "Phiên bbb")
+    page.wait_for_selector("tr.d", state="detached", timeout=5000)
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+    page.mouse.move(5, 5)
+    rename("bbb", "Sync unblocked search")
+    page.wait_for_selector("text=Sync unblocked search", timeout=5000)
+    page.fill("input[type=search]", "")
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+    page.mouse.move(5, 5)
+    page.click("tr.s:has-text('Sync unblocked search')")
+    page.wait_for_selector("tr.d")
+    page.locator("tr.d select[aria-label='Chuyển sang nhóm']").select_option("Chưa phân loại")
+    page.wait_for_selector("tr.d", state="detached", timeout=5000)
+    assert page.evaluate("state.open") is None, "state.open was not cleared after moving session"
+    store.update(home, lambda x: (x["choices"].__setitem__("bbb", "C-CodeX"), x["moves"].pop("bbb", None)))
+    srv.sync.invalidate()
+    page.wait_for_selector("text=Sync unblocked search", timeout=5000)
+    page.click("tr.s:has-text('Sync unblocked search')")
+    page.wait_for_selector("tr.d")
+    page.mouse.move(5, 5)
+    store.update(home, lambda x: x["choices"].__setitem__("bbb", "Chưa phân loại"))
+    srv.sync.invalidate()
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    page.locator("#toast button:has-text('Cập nhật')").click()
+    page.wait_for_selector("tr.d", state="detached", timeout=5000)
+    assert page.evaluate("state.open") is None, "state.open was not cleared when session removed by sync"
+    store.update(home, lambda x: x["choices"].__setitem__("bbb", "C-CodeX"))
+    srv.sync.invalidate()
+    page.wait_for_selector("text=Sync unblocked search", timeout=5000)
+
+    # (2) keyboard focus-visible in nav or main counts as reading, and keyboard apply restores focus or falls back to main
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+    page.mouse.move(5, 5)
+    page.keyboard.press("Tab")
+    nav_focus_ok = page.evaluate("document.querySelector('nav').contains(document.activeElement) && document.activeElement.matches(':focus-visible')")
+    assert nav_focus_ok, "Tab did not focus-visible a nav item"
+    nav_proj_text = page.evaluate("window.__navFocus = document.activeElement; document.activeElement.textContent")
+    rename("bbb", "Sync nav kbd")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    assert page.locator("text=Sync nav kbd").count() == 0, "applied while nav had keyboard focus"
+    assert page.evaluate("document.activeElement === window.__navFocus"), "nav keyboard focus dropped"
+    page.locator("#toast button.primary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("text=Sync nav kbd", timeout=5000)
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+    restored_nav = page.evaluate("document.querySelector('nav').contains(document.activeElement) && document.activeElement.textContent")
+    assert restored_nav == nav_proj_text, f"keyboard apply did not restore focus to nav item: {restored_nav!r} vs {nav_proj_text!r}"
+    # focus-visible inside main (tab button)
+    page.locator("input[type=search]").focus()
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")
+    main_focus_ok = page.evaluate("document.querySelector('main').contains(document.activeElement) && document.activeElement.matches(':focus-visible')")
+    assert main_focus_ok, "Tab did not focus-visible a main control"
+    page.evaluate("window.__mainFocus = document.activeElement")
+    rename("bbb", "Sync main kbd")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    assert page.locator("text=Sync main kbd").count() == 0, "applied while main control had keyboard focus"
+    assert page.evaluate("document.activeElement === window.__mainFocus"), "main keyboard focus dropped"
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+    page.wait_for_selector("text=Sync main kbd", timeout=5000)
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+    # keyboard apply with no prior focused control puts focus on main
+    page.locator("main table").hover()
+    rename("bbb", "Sync kbd fallback")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    page.mouse.move(5, 5)
+    page.locator("#toast button.primary").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("text=Sync kbd fallback", timeout=5000)
+    assert page.evaluate("document.activeElement === document.querySelector('main')"), "keyboard apply did not fall back to main"
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+    assert not page.evaluate("document.querySelector('main').hasAttribute('tabindex')"), "main kept tabindex after blur"
+
+    # mouse open + Esc leaves :focus-visible on opener but must not block sync
+    page.locator(".doc-name").first.click()
+    page.wait_for_selector("dialog.viewer[open]")
+    page.mouse.move(5, 5)
+    page.keyboard.press("Escape")
+    page.wait_for_selector("dialog.viewer", state="detached", timeout=5000)
+    rename("bbb", "Sync mouse esc")
+    page.wait_for_selector("text=Sync mouse esc", timeout=5000)
+    assert page.locator("#toast").count() == 0, "mouse open + Esc blocked auto-apply"
+
+    # (5) non-collapsed selection inside main and held pointer button count as reading
+    sel_text = page.evaluate("""() => {
+        const h1 = document.querySelector('main h1');
+        const r = document.createRange();
+        r.selectNodeContents(h1);
+        const s = window.getSelection();
+        s.removeAllRanges();
+        s.addRange(r);
+        return s.toString();
+    }""")
+    assert sel_text == "C-CodeX", sel_text
+    rename("bbb", "Sync text select")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    assert page.locator("text=Sync text select").count() == 0, "applied while text was selected"
+    assert page.evaluate("window.getSelection().toString()") == "C-CodeX", "selection cleared during sync"
+    page.evaluate("window.getSelection().removeAllRanges()")
+    page.wait_for_selector("text=Sync text select", timeout=5000)
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+    h1_box = page.locator("main h1").bounding_box()
+    page.mouse.move(h1_box["x"] + h1_box["width"] / 2, h1_box["y"] + h1_box["height"] / 2)
+    page.mouse.down()
+    rename("bbb", "Sync pointer hold")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    assert page.locator("text=Sync pointer hold").count() == 0, "applied while pointer button was held"
+    page.mouse.up()
+    page.mouse.move(5, 5)
+    page.wait_for_selector("text=Sync pointer hold", timeout=5000)
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+    # non-primary button must not set pointerDown, and contextmenu or buttons=0 pointermove clears it
+    page.mouse.move(h1_box["x"] + h1_box["width"] / 2, h1_box["y"] + h1_box["height"] / 2)
+    page.mouse.down(button="middle")
+    assert not page.evaluate("pointerDown"), "non-primary button set pointerDown"
+    page.mouse.up(button="middle")
+    page.mouse.down(button="left")
+    assert page.evaluate("pointerDown"), "primary button did not set pointerDown"
+    page.evaluate("document.querySelector('main h1').dispatchEvent(new MouseEvent('contextmenu', {bubbles: true}))")
+    assert not page.evaluate("pointerDown"), "contextmenu did not clear pointerDown"
+    page.mouse.up(button="left")
+    page.mouse.down(button="left")
+    page.evaluate("document.querySelector('main h1').dispatchEvent(new PointerEvent('pointermove', {buttons: 1, bubbles: true}))")
+    assert page.evaluate("pointerDown"), "pointermove with buttons=1 cleared pointerDown"
+    page.evaluate("document.querySelector('main h1').dispatchEvent(new PointerEvent('pointermove', {buttons: 0, bubbles: true}))")
+    assert not page.evaluate("pointerDown"), "pointermove with buttons=0 did not clear pointerDown"
+    page.mouse.up(button="left")
+    page.mouse.move(5, 5)
+
+    # (c) focused search input delays apply and keeps the same node and focus
+    page.locator("input[type=search]").focus()
+    page.evaluate("window.__searchNode = document.querySelector('input[type=search]')")
+    rename("bbb", "Sync search focus")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    assert page.locator("text=Sync search focus").count() == 0, "applied while search was focused"
+    same_focus = page.evaluate("document.querySelector('input[type=search]') === window.__searchNode && document.activeElement === window.__searchNode")
+    assert same_focus, "search node or focus was lost"
+    page.evaluate("document.activeElement.blur()")
+    page.wait_for_selector("text=Sync search focus", timeout=5000)
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+
+    # (d) pointer over session table blocks redraw until pointer moves away
+    page.locator("main table").hover()
+    rename("bbb", "Sync table hover")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    assert page.locator("text=Sync table hover").count() == 0, "redrew while hovering session table"
+    wait_polls(1)
+    assert page.locator("text=Sync table hover").count() == 0, "applied on later tick while hovering"
+    page.mouse.move(5, 5)
+    page.wait_for_selector("text=Sync table hover", timeout=5000)
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+
+    # load() after a user change clears pendingData
+    page.click("tr.s >> nth=0")
+    page.wait_for_selector("tr.d")
+    page.mouse.move(5, 5)
+    rename("bbb", "Sync before change")
+    page.wait_for_selector("#toast:has-text('Có cập nhật mới')", timeout=5000)
+    assert page.evaluate("pendingData !== null"), "pendingData not set"
+    page.locator("tr.d button.pin[aria-pressed] >> nth=0").click()
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+    page.wait_for_selector("text=Sync before change", timeout=5000)
+    assert page.evaluate("pendingData === null"), "load() after user change did not clear pendingData"
+    page.mouse.move(5, 5)
+    page.locator("tr.s >> nth=0").dispatch_event("click")
+    page.wait_for_selector("tr.d", state="detached", timeout=5000)
+
+    # (e) viewer open: real toast click, contrast, doc toast precedence + restore, collapse applies with pointer away
+    page.click("tr.s >> nth=0")
+    page.wait_for_selector("tr.d")
+    page.click(".doc-name:has-text('plan.md') >> nth=0")
+    page.wait_for_selector("dialog.viewer[open]")
+    page.mouse.move(5, 5)
+    rename("bbb", "Sync viewer click")
+    page.wait_for_selector("dialog.viewer #toast:has-text('Có cập nhật mới')", timeout=5000)
+    low = page.evaluate(CONTRAST)
+    assert not low, f"low contrast with toast in viewer: {low}"
+    page.screenshot(path=f"{out}/sync_viewer_toast.png")
+    page.locator("dialog.viewer #toast button:has-text('Cập nhật')").click()
+    page.wait_for_selector("#toast", state="detached", timeout=5000)
+    page.wait_for_selector("text=Sync viewer click", timeout=5000)
+    assert page.locator("dialog.viewer[open]").count() == 1, "viewer closed on toast click"
+    # hub toast never replaces a doc toast, and closing doc toast restores hub toast
+    page.evaluate("showToast('Tài liệu đã đổi', [{text:'Tải lại', on:function(){}}], 'doc')")
+    page.wait_for_selector("dialog.viewer #toast:has-text('Tài liệu đã đổi')", timeout=5000)
+    rename("bbb", "Sync viewer open")
+    page.wait_for_function("pendingData && pendingData.sessions.some(s => s.title === 'Sync viewer open')", timeout=5000)
+    assert page.locator("dialog.viewer #toast:has-text('Tài liệu đã đổi')").count() == 1, "hub toast replaced doc toast"
+    page.locator("dialog.viewer #toast button[aria-label='Đóng thông báo']").click()
+    page.wait_for_selector("dialog.viewer #toast:has-text('Có cập nhật mới')", timeout=5000)
+    # closing dialog with doc toast restores hub toast on body when still reading
+    page.evaluate("showToast('Tài liệu đã đổi', [{text:'Tải lại', on:function(){}}], 'doc')")
+    page.wait_for_selector("dialog.viewer #toast:has-text('Tài liệu đã đổi')", timeout=5000)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    wait_polls(1)
+    assert page.locator("text=Sync viewer open").count() == 0, "visibilitychange applied while viewer was open"
+    page.locator("dialog.viewer button:has-text('Đóng')").click()
+    page.wait_for_selector("dialog.viewer", state="detached", timeout=5000)
+    page.mouse.move(5, 5)
+    wait_polls(2)
+    assert page.locator("tr.d").count() == 1, "expanded row closed after viewer close"
+    assert page.locator("text=Sync viewer open").count() == 0, "applied while row was still expanded"
+    assert page.locator("body > #toast:has-text('Có cập nhật mới')").count() == 1, "hub toast did not return to body after doc toast"
+    # move pointer away before collapsing so collapse itself applies immediately
+    page.mouse.move(5, 5)
+    page.locator("tr.s >> nth=0").dispatch_event("click")
+    assert page.locator("text=Sync viewer open").count() >= 1, "collapse itself did not apply pendingData"
+    assert page.locator("#toast").count() == 0, "toast remained after collapse apply"
+
+    # Docs tab "Cũ" stays open across an apply
+    page.click(".tabs button >> nth=1")
+    page.wait_for_selector("button:has-text('Đánh dấu cũ')")
+    page.locator("button:has-text('Đánh dấu cũ') >> nth=0").click()
+    page.wait_for_selector("details summary")
+    page.locator("details summary").click()
+    page.wait_for_selector("details[open]")
+    page.mouse.move(5, 5)
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+    rename("bbb", "Sync docs old open")
+    page.wait_for_function("DATA.some(s => s.title === 'Sync docs old open')", timeout=5000)
+    assert page.locator("details[open]").count() == 1, "Docs tab Cũ closed across apply"
+    page.click(".tabs button >> nth=0")
+    page.wait_for_selector("tr.s")
+    page.mouse.move(5, 5)
+    page.evaluate("document.activeElement && document.activeElement.blur()")
+
+    # (f) nav.scrollTop stays preserved across an apply
+    store.update(home, lambda x: x["projects"].extend([f"NavProj {i}" for i in range(25)]))
+    srv.sync.invalidate()
+    page.wait_for_selector("nav button:has-text('NavProj 24')", timeout=5000)
+    page.evaluate("document.querySelector('nav').scrollTop = 180")
+    nt = page.evaluate("document.querySelector('nav').scrollTop")
+    assert nt > 0, f"nav did not scroll: {nt}"
+    rename("bbb", "Sync nav scroll")
+    page.wait_for_selector("text=Sync nav scroll", timeout=5000)
+    assert page.evaluate("document.querySelector('nav').scrollTop") == nt, "nav.scrollTop reset across apply"
+
+    # (g) stale line appears on build error without redrawing search input, then disappears after recovery
+    page.evaluate("window.__staleSearch = document.querySelector('input[type=search]')")
+    orig_build = build.build_data
+    try:
+        build.build_data = lambda _home: (_ for _ in ()).throw(RuntimeError("boom"))
+        srv.sync.invalidate()
+        page.wait_for_selector(".note:has-text('Hub không làm mới được dữ liệu, đang hiện bản cũ.')", timeout=5000)
+        assert page.evaluate("document.querySelector('input[type=search]') === window.__staleSearch"), "stale line redrew search input"
+    finally:
+        build.build_data = orig_build
+    srv.sync.invalidate()
+    page.wait_for_selector("text=Hub không làm mới được dữ liệu, đang hiện bản cũ.", state="detached", timeout=10000)
+
+    # (h) token change stops polling, shows restart toast in open dialog, and moves it back to body on close
+    page.locator(".doc-name").first.click()
+    page.wait_for_selector("dialog.viewer[open]")
+    orig_token = srv.token
+    try:
+        srv.token = "new-t0ken"
+        page.wait_for_selector("dialog.viewer #toast:has-text('Hub đã khởi động lại')", timeout=5000)
+        assert page.locator("dialog.viewer #toast button:has-text('Tải lại trang')").count() == 1, "restart toast missing reload button"
+        page.locator("dialog.viewer button:has-text('Đóng')").click()
+        page.wait_for_selector("dialog.viewer", state="detached", timeout=5000)
+        assert page.locator("body > #toast:has-text('Hub đã khởi động lại')").count() == 1, "restart toast did not move back to body"
+        polls_after = []
+        page.on("request", lambda r: polls_after.append(r.url) if r.url.endswith("/api/version") else None)
+        page.wait_for_timeout(700)
+        assert not polls_after, f"polling continued after 403: {polls_after}"
+    finally:
+        srv.token = orig_token
+
+    assert not (errors or alerts or external), (errors, alerts, external)
+    page.close()
+
+    # sync fetch AbortController 10s timeout recovers polling after a hung request
+    tpage = browser.new_page(viewport={"width": 1280, "height": 500})
+    terrors = []
+    tpage.on("pageerror", lambda e: terrors.append(str(e)))
+    tpage.clock.install()
+    tpage.add_init_script("window.HUB_POLL_MS = 300")
+    tpage.goto(url)
+    tpage.wait_for_selector("nav button")
+    tpage.click("nav button:has-text('C-CodeX')")
+    tpage.wait_for_selector("tr.s")
+    tpage.mouse.move(5, 5)
+    tpage.evaluate("document.activeElement && document.activeElement.blur()")
+    tpage.evaluate("""() => {
+        const origFetch = window.fetch;
+        window.__stalled = 0;
+        window.__aborted = 0;
+        window.fetch = (u, opts) => {
+            if (!window.__stalled && String(u).endsWith('/api/version')) {
+                window.__stalled = 1;
+                return new Promise((_res, rej) => {
+                    if (opts && opts.signal) {
+                        opts.signal.addEventListener('abort', () => {
+                            window.__aborted++;
+                            rej(new DOMException('Aborted', 'AbortError'));
+                        });
+                    }
+                });
+            }
+            return origFetch(u, opts);
+        };
+    }""")
+    tpage.clock.fast_forward(350)
+    tpage.wait_for_function("window.__stalled === 1", timeout=5000)
+    tpage.clock.fast_forward(9000)
+    assert tpage.evaluate("window.__aborted === 0 && ticking === true"), "sync fetch aborted before 10s"
+    tpage.clock.fast_forward(1500)
+    tpage.wait_for_function("window.__aborted === 1 && ticking === false", timeout=5000)
+    rename("bbb", "Sync after timeout")
+    tpage.clock.fast_forward(350)
+    tpage.wait_for_selector("text=Sync after timeout", timeout=5000)
+    assert not terrors, terrors
+    tpage.close()
+    print("sync ok")
+
+
 def main(out: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         home = make_home(Path(tmp))
@@ -142,65 +584,70 @@ def main(out: str) -> None:
         list_files(home, decks.values())
         opened = []
         srv = server.make_server(home, 0, "t0ken", opener=opened.append, quicklook=fake_quicklook)
+        srv.sync.start()
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{srv.server_address[1]}/"
-        with sync_playwright() as p:
-            try:
-                browser = p.chromium.launch()
-            except Exception:
-                browser = p.chromium.launch(channel="chrome")
-            for name, w, h in (("desktop", 1440, 1000), ("mobile", 390, 844)):
-                page = browser.new_page(viewport={"width": w, "height": h})
-                errors, alerts, external = [], [], []
-                page.on("pageerror", lambda e: errors.append(str(e)))
-                page.on("dialog", lambda d: (alerts.append(d.message), d.dismiss()))
-                page.on("request", lambda r: None if r.url.startswith(url) else external.append(r.url))
-                page.goto(url)
-                page.wait_for_selector("nav button")
-                page.click("nav button:has-text('C-CodeX')")
-                page.wait_for_selector("tr.s")
-                page.screenshot(path=f"{out}/{name}.png")
-                assert page.locator(f"text={EVIL}").count() >= 1, "hostile title is not shown as text"
-                assert page.locator("img[src=x]").count() == 0, "hostile title became HTML"
-                page.click("tr.s >> nth=0")
-                page.screenshot(path=f"{out}/{name}_expanded.png")
-                if not page.locator(".pins .item").count():
-                    page.locator("button.pin[aria-pressed=false]").first.click()
-                page.wait_for_selector(".pins .item")
-                page.reload()
-                page.wait_for_selector("nav button")
-                page.click("nav button:has-text('C-CodeX')")
-                page.wait_for_selector(".pins .item")
-                over = page.evaluate("document.documentElement.scrollWidth - innerWidth")
-                low = page.evaluate(CONTRAST)
-                page.click(".doc-name:has-text('plan.md') >> nth=0")
-                doc = page.frame_locator("dialog.viewer iframe")
-                doc.locator("table").wait_for()
-                assert doc.locator("h1").inner_text() == "Plan"
-                assert doc.locator("img[src=x]").count() == 0, "raw HTML in markdown became HTML"
-                frame = page.locator("dialog.viewer iframe").element_handle().content_frame()
-                reach = frame.evaluate("() => { try { return String(parent.TOKEN) } catch (e) { return 'blocked' } }")
-                assert reach == "blocked", f"document can read the page: {reach}"
-                page.screenshot(path=f"{out}/{name}_viewer.png")
-                page.keyboard.press("Escape")
-                page.wait_for_selector("dialog.viewer", state="detached", timeout=3000)  # closing must remove the frame
-                leaked = []
-                page.context.route("https://example.org/**", lambda r: (leaked.append(r.request.url), r.abort()))
-                page.click(".doc-name:has-text('evil.html') >> nth=0")
-                page.wait_for_timeout(800)
-                assert not leaked, f"a document sent data out by navigating its frame: {leaked}"
-                external.clear()
-                page.keyboard.press("Escape")
-                page.locator("dialog.viewer").evaluate_all("l => l.forEach(d => d.close())")
-                for tab in (1, 2):
-                    page.click(f".tabs button >> nth={tab}")
-                    page.screenshot(path=f"{out}/{name}_tab{tab}.png")
-                print(name, "| errors:", errors, "| alerts:", alerts, "| external:", external, "| overflow:", over, "| low contrast:", low)
-                assert not (errors or alerts or external or low) and over <= 0
-                page.close()
-            check_slides(browser, url, decks, opened, out)
-            browser.close()
-        srv.shutdown()
+        try:
+            with sync_playwright() as p:
+                try:
+                    browser = p.chromium.launch()
+                except Exception:
+                    browser = p.chromium.launch(channel="chrome")
+                for name, w, h in (("desktop", 1440, 1000), ("mobile", 390, 844)):
+                    page = browser.new_page(viewport={"width": w, "height": h})
+                    errors, alerts, external = [], [], []
+                    page.on("pageerror", lambda e: errors.append(str(e)))
+                    page.on("dialog", lambda d: (alerts.append(d.message), d.dismiss()))
+                    page.on("request", lambda r: None if r.url.startswith(url) else external.append(r.url))
+                    page.goto(url)
+                    page.wait_for_selector("nav button")
+                    page.click("nav button:has-text('C-CodeX')")
+                    page.wait_for_selector("tr.s")
+                    page.screenshot(path=f"{out}/{name}.png")
+                    assert page.locator(f"text={EVIL}").count() >= 1, "hostile title is not shown as text"
+                    assert page.locator("img[src=x]").count() == 0, "hostile title became HTML"
+                    page.click("tr.s >> nth=0")
+                    page.screenshot(path=f"{out}/{name}_expanded.png")
+                    if not page.locator(".pins .item").count():
+                        page.locator("button.pin[aria-pressed=false]").first.click()
+                    page.wait_for_selector(".pins .item")
+                    page.reload()
+                    page.wait_for_selector("nav button")
+                    page.click("nav button:has-text('C-CodeX')")
+                    page.wait_for_selector(".pins .item")
+                    over = page.evaluate("document.documentElement.scrollWidth - innerWidth")
+                    low = page.evaluate(CONTRAST)
+                    page.click(".doc-name:has-text('plan.md') >> nth=0")
+                    doc = page.frame_locator("dialog.viewer iframe")
+                    doc.locator("table").wait_for()
+                    assert doc.locator("h1").inner_text() == "Plan"
+                    assert doc.locator("img[src=x]").count() == 0, "raw HTML in markdown became HTML"
+                    frame = page.locator("dialog.viewer iframe").element_handle().content_frame()
+                    reach = frame.evaluate("() => { try { return String(parent.TOKEN) } catch (e) { return 'blocked' } }")
+                    assert reach == "blocked", f"document can read the page: {reach}"
+                    page.screenshot(path=f"{out}/{name}_viewer.png")
+                    page.keyboard.press("Escape")
+                    page.wait_for_selector("dialog.viewer", state="detached", timeout=3000)  # closing must remove the frame
+                    leaked = []
+                    page.context.route("https://example.org/**", lambda r: (leaked.append(r.request.url), r.abort()))
+                    page.click(".doc-name:has-text('evil.html') >> nth=0")
+                    page.wait_for_timeout(800)
+                    assert not leaked, f"a document sent data out by navigating its frame: {leaked}"
+                    external.clear()
+                    page.keyboard.press("Escape")
+                    page.locator("dialog.viewer").evaluate_all("l => l.forEach(d => d.close())")
+                    for tab in (1, 2):
+                        page.click(f".tabs button >> nth={tab}")
+                        page.screenshot(path=f"{out}/{name}_tab{tab}.png")
+                    print(name, "| errors:", errors, "| alerts:", alerts, "| external:", external, "| overflow:", over, "| low contrast:", low)
+                    assert not (errors or alerts or external or low) and over <= 0
+                    page.close()
+                check_slides(browser, url, decks, opened, out)
+                check_sync(browser, url, home, srv, out)
+                browser.close()
+        finally:
+            srv.sync.stop()
+            srv.shutdown()
     print("UI check passed")
 
 

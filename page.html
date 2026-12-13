@@ -19,6 +19,7 @@
 .doc-name{border:0;padding:0;font-weight:500;flex:0 1 auto;min-width:0;text-align:left}.doc-name:hover{background:transparent;text-decoration:underline;text-underline-offset:3px}.doc.old .doc-name{color:var(--muted)}
 dialog.viewer{width:min(1040px,96vw);max-width:none;height:92vh;max-height:none;padding:0;overflow:hidden}dialog.viewer[open]{display:flex;flex-direction:column}.vhead{display:flex;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}.vhead>div{flex:1;min-width:0}.vhead button{flex:none}.vbody{flex:1;min-height:0;display:grid;place-items:center}.vbody iframe{width:100%;height:100%;border:0;background:#fff}.vbody img{max-width:100%;max-height:100%;object-fit:contain}.vbody p{margin:0;padding:20px;text-align:center}.vnote{margin:0;padding:6px 16px;border-bottom:1px solid var(--line)}.item .doc-name{justify-self:start;max-width:100%}
 @media(max-width:760px){dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
+#toast{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:min(420px,calc(100vw - 40px))}#toast button{padding:5px 10px;font-size:13px}#toast .toast-close{border-color:transparent;padding:4px 8px;line-height:1}
 </style>
 </head>
 <body>
@@ -29,8 +30,11 @@ dialog.viewer{width:min(1040px,96vw);max-width:none;height:92vh;max-height:none;
 <script>
 var TOKEN = "__TOKEN__";
 var DATA = [], projects = [], pins = [], pending = 0, warnings = [];
+var dataVersion = 0, pendingData = null, dragging = false, POLL_MS = window.HUB_POLL_MS || 5000;
+var stale = false, loadSeq = 0, syncTimer = null, ticking = false, syncStopped = false, toastKind = null, hubDismissed = false, pointerDown = false, kbdNav = false, focusBeforeToast = null;
+var STALE_MSG = "Hub không làm mới được dữ liệu, đang hiện bản cũ.";
 var COLORS = {"Document":"#b26bff","MyOpp":"#ff8a3d","Task planner":"#4cc3ff","C-CodeX":"#7c8cff","ZP TH EDI":"#2fd4c0","Presale":"#ff8a3d","Web / Dojo":"#ff6fb5","Personal":"#ffd166","Chưa phân loại":"#777570"};
-var state = {project:null, tab:"over", q:"", open:null, from:"", to:"", tool:"", limit:30, range:"", allDocs:false, showDraft:false};
+var state = {project:null, tab:"over", q:"", open:null, from:"", to:"", tool:"", limit:30, range:"", allDocs:false, showDraft:false, oldOpen:false};
 var nav = document.querySelector("nav"), main = document.querySelector("main");
 
 function el(tag, attrs){
@@ -60,20 +64,233 @@ function match(){ var q = state.q.toLowerCase(); return Array.prototype.join.cal
 var params = new URLSearchParams(location.search);
 state.from = params.get("from") || ""; state.to = params.get("to") || "";
 if (state.from || state.to) state.range = "custom";
-async function api(path, body){
-  var opts = {headers:{"X-Hub-Token":TOKEN}};
+async function api(path, body, timeoutMs){
+  var opts = {headers:{"X-Hub-Token":TOKEN}}, timer = null;
   if (body !== undefined) { opts.method = "POST"; opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
-  var response = await fetch(path, opts), data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Không thể hoàn tất yêu cầu");
-  return data;
+  if (timeoutMs) {
+    var ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    timer = setTimeout(function(){ ctrl.abort(); }, timeoutMs);
+  }
+  try {
+    var response = await fetch(path, opts), data = {};
+    try { data = await response.json(); } catch (e) { if (opts.signal && opts.signal.aborted) throw e; }
+    if (!response.ok) {
+      var err = new Error(data.error || "Không thể hoàn tất yêu cầu");
+      err.status = response.status;
+      throw err;
+    }
+    return data;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+// count focus as reading only after keyboard navigation
+document.addEventListener("keydown", function(e){
+  if (e.key === "Tab" || e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowRight") kbdNav = true;
+}, true);
+document.addEventListener("pointerdown", function(e){
+  kbdNav = false;
+  if (e.button === 0) pointerDown = true;
+}, true);
+function clearPointer(){ pointerDown = false; }
+window.addEventListener("pointerup", clearPointer);
+window.addEventListener("pointercancel", clearPointer);
+window.addEventListener("contextmenu", clearPointer);
+window.addEventListener("pointermove", function(e){ if (e.buttons === 0) pointerDown = false; });
+window.addEventListener("blur", clearPointer);
+function describeFocus(ae){
+  if (!ae || ae === document.body || ae === main || ae === nav) return null;
+  var info = {node:ae};
+  if (nav.contains(ae)) {
+    info.in = "nav";
+    if (ae.dataset && ae.dataset.proj) info.sel = '.proj[data-proj="' + CSS.escape(ae.dataset.proj) + '"]';
+    else if (ae.classList && ae.classList.contains("newgroup")) info.sel = ".newgroup";
+  } else if (main.contains(ae)) {
+    info.in = "main";
+    if (ae.type === "search") { info.sel = "input[type=search]"; info.start = ae.selectionStart; info.end = ae.selectionEnd; info.dir = ae.selectionDirection; }
+    else if (ae.dataset && ae.dataset.id) info.sel = 'tr.s[data-id="' + CSS.escape(ae.dataset.id) + '"]';
+    else if (ae.dataset && ae.dataset.tab) info.sel = '.tabs button[data-tab="' + CSS.escape(ae.dataset.tab) + '"]';
+    else if (ae.getAttribute && ae.getAttribute("aria-label")) info.sel = ae.tagName.toLowerCase() + '[aria-label="' + CSS.escape(ae.getAttribute("aria-label")) + '"]';
+    else if (ae.classList && ae.classList.contains("doc-name") && ae.title) info.sel = '.doc-name[title="' + CSS.escape(ae.title) + '"]';
+    else if (ae.tagName === "BUTTON") info.text = ae.textContent;
+  }
+  return info;
+}
+function restoreFocus(info){
+  if (!info) return false;
+  var target = info.node && info.node.isConnected ? info.node : null;
+  if (!target && info.in) {
+    var root = info.in === "nav" ? nav : main;
+    if (info.sel) target = root.querySelector(info.sel);
+    else if (info.text !== undefined) target = Array.prototype.find.call(root.querySelectorAll("button"), function(b){ return b.textContent === info.text; }) || null;
+  }
+  if (!target) return false;
+  target.focus({preventScroll:true});
+  if (info.start !== null && info.start !== undefined && target.setSelectionRange) {
+    try { target.setSelectionRange(info.start, info.end, info.dir || "none"); } catch (e) {}
+  }
+  return true;
+}
+document.addEventListener("focusin", function(e){
+  var t = document.getElementById("toast");
+  if (t && t.contains(e.target)) return;
+  focusBeforeToast = describeFocus(e.target);
+});
+document.addEventListener("focusout", function(e){
+  var t = document.getElementById("toast");
+  if (!e.relatedTarget && (!t || !t.contains(e.target))) focusBeforeToast = null;
+});
+function hasMainSelection(){
+  var sel = window.getSelection && window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+  var r = sel.getRangeAt(0);
+  return main.contains(r.startContainer) || main.contains(r.endContainer) || main.contains(r.commonAncestorContainer);
+}
+function isReading(){
+  var ae = document.activeElement;
+  var inMain = ae && ae !== main && main.contains(ae);
+  var inNav = ae && ae !== nav && nav.contains(ae);
+  return !!(document.querySelector("dialog[open]") || main.querySelector("tr.d") || dragging || pointerDown ||
+    main.querySelector("table:hover, .item:hover") || hasMainSelection() ||
+    ((inMain || inNav) && ae.matches && ((kbdNav && ae.matches(":focus-visible")) || (inMain && ae.matches("input, select")))));
+}
+function mountToast(){
+  var t = document.getElementById("toast");
+  if (!t) return;
+  var host = document.querySelector("dialog[open]") || document.body;
+  if (t.parentElement !== host) host.append(t);
+}
+function onDialogClose(dlg){
+  var t = document.getElementById("toast");
+  if (t && toastKind === "doc") { hideToast("doc"); return; }
+  if (t && dlg.contains(t)) (document.querySelector("dialog[open]") || document.body).append(t);
+}
+function showHubToast(){
+  if (syncStopped || !pendingData || hubDismissed) return;
+  showToast("Có cập nhật mới", [{text:"Cập nhật", on:flushPending}], "hub");
+}
+function hideToast(kind){
+  var t = document.getElementById("toast");
+  if (!t || (kind && toastKind !== kind)) return;
+  var prev = toastKind;
+  t.remove();
+  toastKind = null;
+  if (prev === "doc" && isReading()) showHubToast();
+}
+function showToast(text, actions, kind){
+  kind = kind || "hub";
+  var cur = document.getElementById("toast");
+  if (kind === "hub" && cur) return;
+  if (cur) cur.remove();
+  toastKind = kind;
+  var box = el("div", {id:"toast", role:"status"}, el("span", {text:text}));
+  (actions || []).forEach(function(a){
+    var fn = a.on === location.reload ? function(){ location.reload(); } : a.on;
+    box.append(el("button", {class:"primary", text:a.text, on:fn}));
+  });
+  box.append(el("button", {class:"toast-close", "aria-label":"Đóng thông báo", title:"Đóng thông báo", text:"×", on:function(){
+    if (kind === "hub") hubDismissed = true;
+    hideToast(kind);
+  }}));
+  (document.querySelector("dialog[open]") || document.body).append(box);
+}
+function updateNote(){
+  var note = main.querySelector(".note");
+  if (!warnings.length && !stale) { if (note) note.remove(); return; }
+  if (!note) {
+    note = el("div", {class:"note"});
+    var hdr = main.querySelector("header");
+    if (hdr) hdr.after(note); else main.prepend(note);
+  }
+  note.textContent = "";
+  if (warnings.length) note.append(el("div", {text:warnings.join(" · ")}));
+  if (stale) note.append(el("div", {text:STALE_MSG}));
+}
+function setStale(next){
+  if (stale === next) return;
+  stale = next;
+  updateNote();
+}
+function applyData(data){
+  DATA = data.sessions; projects = data.projects; pins = data.pins; pending = data.pending; warnings = data.warnings;
+  if (data.version !== undefined) dataVersion = data.version;
+  if (!projects.includes(state.project)) state.project = projects[0] || null;
+  if (state.open !== null && !sessions(state.project).some(function(s){ return s.id === state.open; })) state.open = null;
+  render(true);
+}
+function flushPending(e){
+  if (!pendingData) return;
+  var data = pendingData, fromKeyboard = !!(e && e.type === "click" && e.detail === 0), savedFocus = focusBeforeToast;
+  pendingData = null;
+  hubDismissed = false;
+  hideToast("hub");
+  applyData(data);
+  if (fromKeyboard && !restoreFocus(savedFocus)) {
+    var fallback = document.querySelector("dialog[open]") || main;
+    if (!fallback.hasAttribute("tabindex")) {
+      fallback.setAttribute("tabindex", "-1");
+      fallback.addEventListener("blur", function(){ fallback.removeAttribute("tabindex"); }, {once:true});
+    }
+    fallback.focus({preventScroll:true});
+  }
+}
+function maybeFlush(){
+  if (pendingData && !isReading()) flushPending();
+}
+function stopSync(){
+  syncStopped = true;
+  if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+  document.removeEventListener("visibilitychange", onVisibility);
+}
+async function syncTick(){
+  if (syncStopped || document.hidden || ticking) return;
+  ticking = true;
+  var seq = loadSeq;
+  try {
+    var v = await api("/api/version", undefined, 10000);
+    setStale(!!v.stale);
+    if (v.version != dataVersion && (!pendingData || v.version != pendingData.version)) {
+      var data = await api("/api/data", undefined, 10000);
+      if (seq !== loadSeq) return;
+      if (isReading()) {
+        pendingData = data;
+        showHubToast();
+      } else {
+        pendingData = null;
+        hubDismissed = false;
+        hideToast("hub");
+        applyData(data);
+      }
+    }
+    maybeFlush();
+  } catch (err) {
+    if (err && err.status === 403) {
+      stopSync();
+      showToast("Hub đã khởi động lại", [{text:"Tải lại trang", on:function(){ location.reload(); }}], "restart");
+    }
+  } finally {
+    ticking = false;
+  }
+}
+function onVisibility(){
+  if (!document.hidden) syncTick();
+}
+function startSync(){
+  if (syncTimer || syncStopped) return;
+  syncTimer = setInterval(syncTick, POLL_MS);
+  document.addEventListener("visibilitychange", onVisibility);
 }
 async function load(){
+  var seq = ++loadSeq;
   if (!DATA.length) main.textContent = "Đang đọc log…";
   try {
     var data = await api("/api/data");
-    DATA = data.sessions; projects = data.projects; pins = data.pins; pending = data.pending; warnings = data.warnings;
-    if (!projects.includes(state.project)) state.project = projects[0] || null;
-    render();
+    if (seq !== loadSeq) return;
+    pendingData = null;
+    hubDismissed = false;
+    hideToast("hub");
+    applyData(data);
   } catch (error) {
     main.textContent = "";
     main.append(el("p", {text:"Không đọc được dữ liệu: " + error.message}), el("button", {text:"Thử lại", on:load}));
@@ -83,6 +300,8 @@ async function change(path, body){
   try { await api(path, body); await load(); }
   catch (error) { alert("Không thể hoàn tất: " + error.message); }
 }
+function getSessionFiles(s){ return Promise.resolve(s.files || []); }
+function getSessionUrls(s){ return Promise.resolve(s.urls || []); }
 function projectFiles(filtered){
   return collect(DATA.filter(function(s){ return !filtered || visible(s); }), "files", "path", state.project);
 }
@@ -91,7 +310,13 @@ function visible(s){ return inRange(s.start, s.end) && (!state.tool || s.tool ==
 function sessions(p){ return DATA.filter(function(s){ return s.project === p && visible(s); }); }
 function collect(list, key, id, project, ignoreRange){
   var seen = {}, out = [];
-  list.forEach(function(s){ s[key].forEach(function(x){ if (!seen[x[id]] && (!project || x.project === project) && (key !== "files" || state.showDraft || !x.draft) && (ignoreRange || !x.at || !project || inRange(x.at, x.at))) { seen[x[id]] = 1; out.push(Object.assign({session:s.title}, x)); } }); });
+  list.forEach(function(s){
+    (s[key] || []).forEach(function(x){
+      if (!seen[x[id]] && (!project || x.project === project) && (key !== "files" || state.showDraft || !x.draft) && (ignoreRange || !x.at || !project || inRange(x.at, x.at))) {
+        seen[x[id]] = 1; out.push(Object.assign({session:s.title}, x));
+      }
+    });
+  });
   return out.sort(function(a,b){ return b.at.localeCompare(a.at); });
 }
 function copy(text, btn){
@@ -139,8 +364,8 @@ function pinnedCard(){
   if (!mine.length) card.append(el("div", {class:"hint", text:"Bấm hình ghim ở một tài liệu để giữ nó ở đây."}));
   return card;
 }
-function docList(s){
-  var docs = s.files.filter(function(f){ return state.showDraft || !f.draft; }).slice().sort(function(a,b){ return (!!a.old - !!b.old) || b.at.localeCompare(a.at); });
+function docList(files){
+  var docs = files.filter(function(f){ return state.showDraft || !f.draft; }).slice().sort(function(a,b){ return (!!a.old - !!b.old) || b.at.localeCompare(a.at); });
   var box = el("div");
   (state.allDocs ? docs : docs.slice(0, 5)).forEach(function(f){
     box.append(el("div", {class:"doc" + (f.old ? " old" : "")}, icon(FILE_ICON),
@@ -188,8 +413,8 @@ function openViewer(f){
     addEventListener("message", onMessage);
     timer = setTimeout(useFallback, 20000);
   }
-  dlg.onclose = function(){ stopWaiting(); dlg.remove(); };
-  document.body.append(dlg); dlg.showModal(); close.focus();
+  dlg.onclose = function(){ stopWaiting(); onDialogClose(dlg); dlg.remove(); maybeFlush(); };
+  document.body.append(dlg); dlg.showModal(); mountToast(); close.focus();
   load(false);
 }
 function fileItem(f, canMark){
@@ -210,18 +435,24 @@ function sessionTable(list){
   function rowFor(s, i){
     var first = el("td", {}, el("div", {class:"clip", text:s.title}),
       el("div", {class:"sub"}, document.createTextNode(when(s.end) + (s.model ? " · " + s.model : "")), el("span", {class:"badge", text:s.tool}), i === 0 && !state.q ? el("span", {class:"tag", text:"Mới nhất"}) : null));
-    var row = el("tr", {class:"s", tabindex:"0", "aria-expanded":String(state.open === s.id)}, first,
+    var nFiles = (s.files || []).filter(function(f){ return state.showDraft || !f.draft; }).length;
+    var row = el("tr", {class:"s", tabindex:"0", "data-id":s.id, "aria-expanded":String(state.open === s.id)}, first,
       el("td", {class:"mono", text:s.minutes ? dur(s.minutes) : "·"}), el("td", {class:"mono", text:s.tokens ? tok(s.tokens) : "·"}),
-      el("td", {class:"mono", text:s.turns ? String(s.turns) : "·"}), el("td", {class:"mono", text:s.files.filter(function(f){ return state.showDraft || !f.draft; }).length ? String(s.files.filter(function(f){ return state.showDraft || !f.draft; }).length) : "·"}));
-    row.onclick = function(){ state.open = state.open === s.id ? null : s.id; state.allDocs = false; render(); };
+      el("td", {class:"mono", text:s.turns ? String(s.turns) : "·"}), el("td", {class:"mono", text:nFiles ? String(nFiles) : "·"}));
+    row.onclick = function(){ var opening = state.open !== s.id; state.open = opening ? s.id : null; state.allDocs = false; render(); if (!opening) maybeFlush(); };
     row.onkeydown = function(e){ if (e.key === "Enter" || e.key === " ") { e.preventDefault(); row.onclick(); } };
     body.append(row);
     if (state.open === s.id) {
       var box = el("td", {colspan:"5"});
       if (s.last) box.append(el("p", {class:"said-line"}, el("span", {text:"Bạn hỏi lần cuối"}), document.createTextNode("“" + s.last + "”")));
-      if (s.files.length) box.append(docList(s));
-      box.append(el("div", {class:"foot"}, resumeButton(s, "primary"), renameButton(s), el("label", {}, el("span", {text:"Nhóm"}), moveSelect(s))));
-      body.append(el("tr", {class:"d"}, box));
+      var foot = el("div", {class:"foot"}, resumeButton(s, "primary"), renameButton(s), el("label", {}, el("span", {text:"Nhóm"}), moveSelect(s)));
+      box.append(foot);
+      var detail = el("tr", {class:"d"}, box);
+      body.append(detail);
+      getSessionFiles(s).then(function(fs){
+        if (!detail.isConnected || state.open !== s.id) return;
+        if (fs && fs.length) box.insertBefore(docList(fs), foot);
+      });
     }
   }
   list.forEach(rowFor);
@@ -269,7 +500,13 @@ function renderBody(box){
     var mark = function(f){ return fileItem(f, true); };
     var rest = fresh.filter(function(f){ return !pinned(f.path); });
     var s = section("Mới nhất", rest.length + " file", rest.map(mark));
-    if (old.length) { var d = el("details", {}, el("summary", {text:"Cũ (" + old.length + " file)"})); old.forEach(function(f){ d.append(mark(f)); }); s.append(d); }
+    if (old.length) {
+      var d = el("details", {}, el("summary", {text:"Cũ (" + old.length + " file)"}));
+      d.open = state.oldOpen;
+      d.ontoggle = function(){ state.oldOpen = d.open; };
+      old.forEach(function(f){ d.append(mark(f)); });
+      s.append(d);
+    }
     var draft = el("input", {type:"checkbox"}); draft.checked = state.showDraft;
     draft.onchange = function(){ state.showDraft = draft.checked; render(); };
     box.append(el("label", {class:"draft-toggle"}, draft, document.createTextNode(" Hiện cả file nháp")), pinnedCard(), s);
@@ -323,8 +560,8 @@ function openRegroup(){
     el("div", {class:"range", style:"margin-top:14px"}, el("span", {text:"Từ"}), from, el("span", {text:"đến"}), to, el("span", {text:"(để trống là tất cả)"})),
     count, opts,
     el("div", {class:"row-actions", style:"margin-top:14px"}, el("button", {class:"primary", text:"Chép lệnh", on:function(){ var cmd = "/project-hub gom" + (from.value ? " --from " + from.value : "") + (to.value ? " --to " + to.value : "") + (dlg.querySelector('input[name="mode"]:checked').value === "full" ? " --full" : ""); copy(cmd, this); }}), el("button", {text:"Đóng", on:function(){ dlg.close(); }})));
-  dlg.onclose = function(){ dlg.remove(); };
-  document.body.append(dlg); dlg.showModal();
+  dlg.onclose = function(){ onDialogClose(dlg); dlg.remove(); maybeFlush(); };
+  document.body.append(dlg); dlg.showModal(); mountToast();
 }
 function renameButton(s){
   return el("button", {text:"Đổi tên", on:function(e){ e.stopPropagation(); var n = (prompt("Tên mới cho phiên", s.title) || "").trim(); if (n && n !== s.title) change("/api/rename", {id:s.id, title:n}); }});
@@ -341,7 +578,7 @@ async function openApply(){
   var actions = el("div", {class:"row-actions", style:"margin-top:14px"}, el("button", {text:"Đóng", on:function(){ dlg.close(); }}));
   function titleOf(id){ var s = DATA.find(function(x){ return x.id === id; }); return s ? s.title : id; }
   dlg.append(el("h2", {text:"Đưa vào cây history của Claude Code"}), content, actions);
-  dlg.onclose = function(){ dlg.remove(); }; document.body.append(dlg); dlg.showModal();
+  dlg.onclose = function(){ onDialogClose(dlg); dlg.remove(); maybeFlush(); }; document.body.append(dlg); dlg.showModal(); mountToast();
   try {
     var preview = await api("/api/apply-preview"); content.textContent = "";
     content.append(el("p", {text:"Đổi tên: " + preview.renames.length + " · Chuyển nhóm: " + preview.moves.length}),
@@ -360,12 +597,20 @@ async function openApply(){
   } catch (e) { content.textContent = "Không đọc được thay đổi: " + e.message; }
 }
 
-function render(){
+function render(preserve){
+  var sy = 0, sx = 0, nt = 0, nl = 0, focusInfo = null;
+  if (preserve) {
+    sy = window.scrollY; sx = window.scrollX; nt = nav.scrollTop; nl = nav.scrollLeft;
+    var ae = document.activeElement;
+    if (ae && (main.contains(ae) || nav.contains(ae))) focusInfo = describeFocus(ae);
+    var det = main.querySelector("details");
+    if (det) state.oldOpen = det.open;
+  }
   nav.textContent = ""; main.textContent = "";
   nav.append(el("div", {class:"brand", text:"Project Hub"}));
   projects.forEach(function(p){
     var list = sessions(p);
-    var b = el("button", {class:"proj" + (p === state.project ? " on" : ""), style:"--c:" + (COLORS[p] || "#888"), "aria-current":String(p === state.project)},
+    var b = el("button", {class:"proj" + (p === state.project ? " on" : ""), style:"--c:" + (COLORS[p] || "#888"), "data-proj":p, "aria-current":String(p === state.project)},
       el("i"), el("span", {class:"clip", text:p}), el("span", {class:"when", text:list.length ? when(list[0].end) : "Không có phiên"}), el("span", {class:"n mono", text:String(list.length)}));
     b.onclick = function(){ state.project = p; state.open = null; state.q = ""; state.limit = 30; render(); };
     nav.append(b);
@@ -378,7 +623,7 @@ function render(){
   main.append(el("header", {}, el("div", {}, el("h1", {text:state.project}),
     el("div", {class:"sub", text:all.length + " phiên · " + files.length + " tài liệu · " + links.length + " link"})),
     el("div", {class:"tools"}, search, regroup)));
-  if (warnings.length) main.append(el("div", {class:"note", text:warnings.join(" · ")}));
+  updateNote();
   main.append(filterBar());
 
   var s = all[0];
@@ -387,14 +632,19 @@ function render(){
     el("div", {class:"title", text:s.title}), el("div", {class:"said", text:s.last ? "Bạn hỏi lần cuối: “" + s.last + "”" : ""}), acts)); }
   var tabs = el("div", {class:"tabs", role:"tablist"});
   [["over","Tổng quan"],["docs","Tài liệu (" + files.length + ")"],["links","Link (" + links.length + ")"]].forEach(function(t){
-    tabs.append(el("button", {role:"tab", "aria-selected":String(state.tab === t[0]), text:t[1], on:function(){ state.tab = t[0]; render(); }}));
+    tabs.append(el("button", {role:"tab", "data-tab":t[0], "aria-selected":String(state.tab === t[0]), text:t[1], on:function(){ state.tab = t[0]; render(); }}));
   });
   var box = el("div");
   search.oninput = function(){ state.q = search.value; renderBody(box); };
   main.append(tabs, box);
   renderBody(box);
+  if (preserve) {
+    if (focusInfo) restoreFocus(focusInfo);
+    nav.scrollTop = nt; nav.scrollLeft = nl;
+    window.scrollTo(sx, sy);
+  }
 }
-load();
+load().then(startSync);
 </script>
 </body>
 </html>
