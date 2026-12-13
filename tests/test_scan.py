@@ -32,7 +32,7 @@ class ClaudeScan(unittest.TestCase):
     def test_api_request_lines_are_not_json_decoded(self):
         log = self.home / ".claude/projects/p/aaa.jsonl"
         with log.open("a", encoding="utf-8") as f:
-            f.write('{"type":"api-request","sessionId":"aaa","params":{"x":"y"},"timestamp":"2026-12-11T04:30:00Z"}\n')
+            f.write('{"type":"api-request","sessionId":"aaa","id":"r1","timestamp":"2026-12-11T04:30:00Z","params":{"x":"y"}}\n')
             f.write('{"type":"api-request-blob","sessionId":"aaa"}\n')
         decoded, real = [], scan.json.loads
 
@@ -45,6 +45,28 @@ class ClaudeScan(unittest.TestCase):
         self.assertEqual([t for t in decoded if t.startswith('{"type":"api-request"')], [])
         self.assertTrue(any(t.startswith('{"type":"api-request-blob"') for t in decoded))
         self.assertEqual(s["end"], "2026-12-11T04:30:00+00:00")
+
+    def test_unusual_api_request_lines_match_full_decoding(self):
+        head = '{"type":"api-request","sessionId":"aaa","id":"r1",'
+        ts = '"timestamp":"2026-12-11T04:30:00Z"'
+        cases = {
+            "space after colon": head + '"timestamp": "2026-12-11T04:30:00Z","params":{}}',
+            "escaped Z": head + '"timestamp":"2026-12-11T04:30:00' + chr(92) + 'u005a","params":{}}',
+            "nested timestamp first": '{"type":"api-request","sessionId":"aaa","params":{"timestamp":"2026-12-11T09:00:00Z"},' + ts + '}',
+            "sidechain": head + ts + ',"isSidechain":true}',
+            "message": head + ts + ',"message":{"role":"user","content":"https://github.com/obra/ponytail"}}',
+        }
+        log = self.home / ".claude/projects/p/aaa.jsonl"
+        base = log.read_text(encoding="utf-8")
+
+        def parse(line):
+            log.write_text(base + line + "\n", encoding="utf-8")
+            return scan._parse_claude_main(log, home=self.home)
+
+        for name, line in cases.items():
+            with self.subTest(name):
+                # "{ " is the same JSON but never takes the shortcut, so it is the fully decoded result
+                self.assertEqual(parse(line), parse("{ " + line[1:]))
 
     def test_all_three_tools(self):
         sessions, warnings = scan.scan_all(self.home)

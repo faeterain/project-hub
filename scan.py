@@ -14,7 +14,7 @@ TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "c
 URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
 URL_SKIP_RE = re.compile(r"localhost|127\.0\.0\.1|example\.|schemas?\.|definite\.app|claude\.com/claude-code|\$|\{|<")
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
-_TS_RE = re.compile(r'"timestamp":"([^"]+)"')
+_TS_RE = re.compile(r'\{"type":"api-request","sessionId":"[^"\\]*","id":"[^"\\]*","timestamp":"([^"\\]+)",')
 CACHE_VERSION = 6  # bump when parsing changes, so cached sessions are parsed again
 
 
@@ -48,11 +48,9 @@ def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
             line = line.strip()
             if not line:
                 continue
-            if line.startswith('{"type":"api-request"'):
-                # these lines are huge and only their timestamp is used
-                m = _TS_RE.search(line)
-                if m is None:
-                    continue
+            m = _TS_RE.match(line)
+            if m and '"message":' not in line and '"isSidechain":' not in line:
+                # shortcut: these lines are huge so only the head is read, a later top-level "cwd" or a corrupt tail goes unseen
                 o = {"type": "api-request", "timestamp": m.group(1)}
             else:
                 try:
