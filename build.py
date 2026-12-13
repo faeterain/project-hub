@@ -103,6 +103,7 @@ def build_data(home: Path) -> dict:
 
     choices = st["choices"]
     renames = st["renames"]
+    local_titles = st["local_titles"]
     moves = st["moves"]
 
     assigned = {
@@ -145,7 +146,7 @@ def build_data(home: Path) -> dict:
             "tool": s["tool"],
             "sub": s["sub"],
             "parent": s["parent"],
-            "title": _mask_urls_in_text(renames.get(sid, s["title"])),
+            "title": _mask_urls_in_text(renames.get(sid, local_titles.get(sid, s["title"]))),
             "project": proj,
             "start": s["start"],
             "end": s["end"],
@@ -167,11 +168,34 @@ def build_data(home: Path) -> dict:
     if any(s["project"] == rules.UNKNOWN for s in sessions):
         projects.append(rules.UNKNOWN)
 
+    queue = classify_pending(sessions, st)
     return {
         "projects": projects,
         "sessions": sessions,
         "pins": st["pins"],
         "folders": st["folders"],
-        "pending": len(renames) + len(moves),
+        "pending": len(queue["renames"]) + len(queue["moves"]),
         "warnings": warnings,
+    }
+
+
+def classify_pending(sessions: list[dict], st: dict) -> dict:
+    """Classify queued renames and moves by session tool from server scan."""
+    tools = {s["id"]: s.get("tool", "") for s in sessions}
+    renames: list[dict] = []
+    moves: list[dict] = []
+    local_renames = 0
+    for sid, title in st["renames"].items():
+        if tools.get(sid) in ("Codex", "agy"):
+            local_renames += 1
+        else:
+            renames.append({"id": sid, "title": _mask_urls_in_text(title)})
+    for sid, proj in st["moves"].items():
+        if tools.get(sid) in ("Codex", "agy"):
+            continue
+        moves.append({"id": sid, "project": proj})
+    return {
+        "renames": renames,
+        "moves": moves,
+        "local_count": len(st.get("local_titles", {})) + local_renames,
     }

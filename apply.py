@@ -200,7 +200,10 @@ def apply_pending(home: Path, running: bool | None = None) -> dict:
     if done_renames or done_moves:
         def _clear(data: dict) -> None:
             for sid in done_renames:
-                data["renames"].pop(sid, None) if data["renames"].get(sid) == renames[sid] else None
+                if data["renames"].get(sid) == renames[sid]:
+                    if sid in non_claude and sid not in data["local_titles"]:
+                        data["local_titles"][sid] = renames[sid]
+                    data["renames"].pop(sid, None)
             for sid in done_moves:
                 data["moves"].pop(sid, None) if data["moves"].get(sid) == moves[sid] else None
         store.update(home, _clear)

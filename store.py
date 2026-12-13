@@ -19,6 +19,7 @@ def _empty() -> dict:
         "projects": [],
         "choices": {},
         "renames": {},
+        "local_titles": {},
         "moves": {},
         "pins": [],
         "doc_state": {},

@@ -334,10 +334,19 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(503, {"error": str(e)})
             return
         if path == "/api/apply-preview":
+            try:
+                _, data = self.server.sync.current()
+                sessions = data.get("sessions", [])
+            except watch.SyncUnavailableError:
+                sessions, _ = scan.scan_all(self.server.home, cache_path=store.data_dir(self.server.home) / "cache.json")
             st = store.load(self.server.home)
+            queue = build.classify_pending(sessions, st)
             self._send_json(200, {
-                "renames": [{"id": k, "title": build._mask_urls_in_text(v)} for k, v in st["renames"].items()],
-                "moves": [{"id": k, "project": v} for k, v in st["moves"].items()],
+                "renames": queue["renames"],
+                "moves": queue["moves"],
+                "claude_count": len(queue["renames"]),
+                "ide_count": len(queue["moves"]),
+                "local_count": queue["local_count"],
                 "ide_running": apply.ide_running(),
             })
             return
@@ -345,6 +354,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._serve_view(path)
             return
         self._send_json(404, {"error": "Not found"})
+
+    def _session_tool(self, sid: str) -> str:
+        try:
+            _, data = self.server.sync.current()
+            sessions = data.get("sessions", [])
+        except watch.SyncUnavailableError:
+            sessions, _ = scan.scan_all(self.server.home, cache_path=store.data_dir(self.server.home) / "cache.json")
+        return next((s.get("tool", "") for s in sessions if s.get("id") == sid), "")
 
     def _is_allowed_doc(self, fp: str) -> bool:
         _, data = self.server.sync.current()
@@ -432,7 +449,14 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(sid, str) or not sid or not isinstance(title, str):
                 self._send_json(400, {"error": "Mã phiên và tiêu đề phải là chuỗi, mã phiên không được để trống"})
                 return
-            store.update(home, lambda st: st["renames"].__setitem__(sid, title))
+            tool = self._session_tool(sid)
+            def _rename(st: dict) -> None:
+                if tool in ("Codex", "agy"):
+                    st["local_titles"][sid] = title
+                    st["renames"].pop(sid, None)
+                else:
+                    st["renames"][sid] = title
+            store.update(home, _rename)
             self.server.sync.invalidate()
             self._send_json(200, {"ok": True})
             return
@@ -442,9 +466,13 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(sid, str) or not sid or not isinstance(proj, str) or not proj:
                 self._send_json(400, {"error": "Mã phiên và tên dự án phải là chuỗi không rỗng"})
                 return
+            tool = self._session_tool(sid)
             def _move(st: dict) -> None:
                 st["choices"][sid] = proj
-                st["moves"][sid] = proj
+                if tool in ("Codex", "agy"):
+                    st["moves"].pop(sid, None)
+                else:
+                    st["moves"][sid] = proj
             store.update(home, _move)
             self.server.sync.invalidate()
             self._send_json(200, {"ok": True})
