@@ -118,7 +118,7 @@ def check_slides(browser, url, decks, opened, out) -> None:
     decks["gone"].unlink()
     page.locator("dialog.viewer button:has-text('Mở bằng app')").click()
     page.wait_for_timeout(800)
-    assert alerts and page.locator("dialog.viewer").count() == 1, "a failed open must keep the viewer and say why"
+    assert not alerts and page.locator("dialog.viewer [role=alert]").count() == 1 and page.locator("dialog.viewer").count() == 1, "a failed open must keep the viewer and say why"
     assert not errors, errors
     page.close()
     print("slides ok")
