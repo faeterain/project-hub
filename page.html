@@ -22,9 +22,9 @@ dialog.viewer{width:min(1040px,96vw);max-width:none;height:92vh;max-height:none;
 dialog.viewer.fs{margin:0;inset:0;width:100vw;height:100dvh;max-width:none;border:0;border-radius:0}
 .viewer.fs .vhead{position:absolute;top:0;left:0;right:0;z-index:3;background:var(--panel);transform:translateY(-100%);transition:transform .18s}
 .viewer.fs .vtop{display:block;position:absolute;top:0;left:0;right:0;height:16px;z-index:2}
-.viewer.fs .vtop:hover~.vhead,.viewer.fs.fs-armed .vhead:hover,.viewer.fs .vhead:focus-within{transform:translateY(0)}
+.viewer.fs .vtop:hover~.vhead,.viewer.fs.fs-armed .vhead:hover,.viewer.fs .vhead:has(:focus-visible){transform:translateY(0)}
 .viewer.fs .vexit{display:block}.viewer.fs .venter{display:none}
-@media(hover:none){.viewer.fs .vhead{transform:translateY(0)}}
+@media(hover:none){.viewer.fs .vhead{position:static;transform:translateY(0)}}
 @media(max-width:760px){.venter{display:none}dialog.viewer{width:100vw;height:100dvh;border:0;border-radius:0;margin:0}.vhead{flex-wrap:wrap}.vhead>div{flex-basis:100%}}
 #toast{position:fixed;right:20px;bottom:20px;z-index:100;display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:min(420px,calc(100vw - 40px))}#toast button{padding:5px 10px;font-size:13px}#toast .toast-close{border-color:transparent;padding:4px 8px;line-height:1}
 </style>
@@ -428,7 +428,6 @@ function openViewer(f){
   dlg.addEventListener("keydown", function(e){
     if (e.key !== "Escape") return;
     if (escapeStep()) e.preventDefault();
-    else fsLeftAt = -Infinity;
   });
   dlg.addEventListener("cancel", function(e){
     if (escapeStep() || performance.now() - fsLeftAt < 150) e.preventDefault();

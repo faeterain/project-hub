@@ -128,6 +128,9 @@ def check_fullscreen(browser, url, home, out) -> None:
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script("window.HUB_POLL_MS = 300")
+    stamp = {"mtime_ns": 1, "size": 1}
+    page.route("**/api/file-stamp?*", lambda r: r.fulfill(json=stamp))
 
     def open_doc(name):
         page.evaluate("""name => {
@@ -162,6 +165,24 @@ def check_fullscreen(browser, url, home, out) -> None:
         page.wait_for_function("document.querySelector('.vhead').getBoundingClientRect().top === 0")
         assert page.get_by_role("button", name="Thoát toàn màn hình", exact=True).is_visible()
         page.screenshot(path=f"{out}/viewer_fullscreen.png")
+
+        # Mouse actions must not pin the header
+        page.mouse.move(640, 400)
+        before_reload = page.locator("dialog.viewer iframe").get_attribute("src")
+        stamp["mtime_ns"] += 1
+        page.get_by_role("button", name="Tải lại", exact=True).click()
+        page.mouse.move(640, 400)
+        page.wait_for_function("src => document.querySelector('dialog.viewer iframe')?.getAttribute('src') !== src", arg=before_reload)
+        page.frame_locator("dialog.viewer iframe").locator("h1").wait_for()
+        page.wait_for_function("document.querySelector('.vhead').getBoundingClientRect().bottom <= 0")
+        stamp["mtime_ns"] += 1
+        page.get_by_role("button", name="Đóng thông báo", exact=True).click()
+        page.mouse.move(640, 400)
+        page.wait_for_function("document.querySelector('.vhead').getBoundingClientRect().bottom <= 0")
+
+        # Keyboard focus still reveals the controls
+        page.keyboard.press("Shift+Tab")
+        page.wait_for_function("document.querySelector('.vhead').getBoundingClientRect().top === 0")
         page.keyboard.press("Escape")
         left()
         page.keyboard.press("Escape")
@@ -210,6 +231,38 @@ def check_fullscreen(browser, url, home, out) -> None:
         left()
         page.keyboard.press("Escape")
         page.wait_for_selector("dialog.viewer", state="detached")
+
+        # A browser fullscreen exit must preserve the cancel guard
+        for late_keydown in (False, True):
+            open_doc("plan.md")
+            enter()
+            assert page.evaluate("""lateKeydown => {
+                const d = document.querySelector('dialog.viewer');
+                document.dispatchEvent(new Event('fullscreenchange'));
+                if (lateKeydown) d.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+                const cancel = new Event('cancel', {cancelable: true});
+                d.dispatchEvent(cancel);
+                return cancel.defaultPrevented && d.open && !d.classList.contains('fs');
+            }""", late_keydown), "browser fullscreen exit did not prevent dialog cancellation"
+            page.get_by_role("button", name="Đóng", exact=True).click()
+            page.wait_for_selector("dialog.viewer", state="detached")
+
+        # Touch controls reserve space above the document
+        touch = browser.new_page(viewport={"width": 1280, "height": 800}, has_touch=True)
+        try:
+            touch.goto(url)
+            touch.wait_for_selector("nav button")
+            touch.evaluate("openViewer(DATA.flatMap(s => s.files || []).find(f => f.path.endsWith('/plan.md')))")
+            touch.get_by_role("button", name="Toàn màn hình", exact=True).click()
+            touch.wait_for_function("""() => {
+                const d = document.querySelector('dialog.viewer.fs');
+                if (!d) return false;
+                const h = d.querySelector('.vhead');
+                return matchMedia('(hover:none)').matches && getComputedStyle(h).position === 'static' &&
+                    d.querySelector('.vbody').getBoundingClientRect().top >= h.getBoundingClientRect().bottom;
+            }""")
+        finally:
+            touch.close()
         assert not errors, errors
     finally:
         page.close()
