@@ -2,178 +2,21 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import tempfile
 
-import found
+from claude_log import DOC_EXTS, PROMPT_SKIP, REMINDER_RE, TOKEN_KEYS, URL_RE, URL_SKIP_RE, _TS_RE, ClaudeLog, _iso_utc, _text_of
 
-DOC_EXTS = (".md", ".html", ".docx", ".pptx", ".xlsx", ".pdf", ".drawio", ".png", ".csv")
-PROMPT_SKIP = ("<", "Base directory", "This session is being", "Caveat:", "[Request")
-TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-URL_RE = re.compile(r"https?://[^\s<>\"'`)\]|\\]+")
-URL_SKIP_RE = re.compile(r"localhost|127\.0\.0\.1|example\.|schemas?\.|definite\.app|claude\.com/claude-code|\$|\{|<")
-REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
-_TS_RE = re.compile(r'\{"type":"api-request","sessionId":"[^"\\]*","id":"[^"\\]*","timestamp":"([^"\\]+)",')
 CACHE_VERSION = 6  # bump when parsing changes, so cached sessions are parsed again
 
 
-def _iso_utc(ts: str) -> datetime | None:
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def _text_of(content) -> str:
-    if isinstance(content, str):
-        return content
-    return " ".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
-
-
 def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
-    ai_title = custom_title = model = cwd = last_cwd = ""
-    prompts, files, urls, seen, times = [], {}, {}, set(), []
-    candidates: dict[str, str] = {}
-    tokens = chars = 0
-    last_ts = ""
-
+    log = ClaudeLog(home, path.stem)
     with path.open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            if not line.endswith("\n"):
-                continue
-            line = line.strip()
-            if not line:
-                continue
-            m = _TS_RE.match(line)
-            if m and '"message":' not in line and '"isSidechain":' not in line:
-                # shortcut: these lines are huge so only the head is read, a later top-level "cwd" or a corrupt tail goes unseen
-                o = {"type": "api-request", "timestamp": m.group(1)}
-            else:
-                try:
-                    o = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(o, dict):
-                    continue
-
-            rtype = o.get("type")
-            if rtype == "ai-title":
-                ai_title = o.get("aiTitle", ai_title)
-            elif rtype == "custom-title":
-                custom_title = o.get("customTitle", custom_title)
-
-            if o.get("isSidechain"):
-                continue
-
-            if isinstance(o.get("cwd"), str) and o["cwd"]:
-                last_cwd = o["cwd"]
-                if not cwd:
-                    cwd = last_cwd
-            rec_cwd = last_cwd
-
-            ts_raw = o.get("timestamp")
-            if isinstance(ts_raw, str) and ts_raw:
-                dt = _iso_utc(ts_raw)
-                if dt is not None:
-                    times.append(dt)
-                    last_ts = dt.isoformat()
-
-            # a message typed while Claude was working is stored as a queued_command, not a user record
-            a = o.get("attachment")
-            if rtype == "attachment" and isinstance(a, dict) and a.get("type") == "queued_command" and (a.get("origin") or {}).get("kind") == "human":
-                queued = _text_of(a.get("prompt")).strip()
-                if queued and not queued.startswith(PROMPT_SKIP):
-                    prompts.append(queued)
-                    chars += len(queued)
-                continue
-
-            m = o.get("message")
-            if not isinstance(m, dict):
-                continue
-
-            c = m.get("content")
-            t = _text_of(c).strip()
-            chars += len(t)
-
-            if rtype == "user" and t and not o.get("isMeta") and not t.startswith(PROMPT_SKIP):
-                prompts.append(t)
-
-            if not o.get("isMeta") and t:
-                clean = REMINDER_RE.sub("", t)
-                for u in URL_RE.findall(clean):
-                    u = u.rstrip(".,:;*_")
-                    if len(u) > 14 and not URL_SKIP_RE.search(u):
-                        urls[u] = last_ts
-
-            if rtype == "assistant":
-                if isinstance(m.get("model"), str):
-                    model = m["model"]
-                mid = m.get("id")
-                if mid is None or mid not in seen:
-                    if mid is not None:
-                        seen.add(mid)
-                    use = m.get("usage") or {}
-                    tokens += sum((use.get(k, 0) or 0) for k in TOKEN_KEYS)
-                found.collect_candidates(t, rec_cwd, home, last_ts, candidates)
-                for b in c if isinstance(c, list) else []:
-                    if not isinstance(b, dict) or b.get("type") != "tool_use":
-                        continue
-                    bname = b.get("name")
-                    binp = b.get("input") or {}
-                    if bname in ("Write", "Edit"):
-                        fp = binp.get("file_path", "")
-                        if isinstance(fp, str) and fp.lower().endswith(DOC_EXTS):
-                            files[fp] = last_ts
-                    elif bname == "Bash":
-                        cmd = binp.get("command", "")
-                        if isinstance(cmd, str):
-                            found.collect_candidates(cmd, found.command_cwd(cmd, rec_cwd, home), home, last_ts, candidates)
-
-    if not prompts or not times or not tokens:
-        return None
-
-    times.sort()
-    start_ts, end_ts = times[0].timestamp(), times[-1].timestamp()
-    for norm, at in candidates.items():
-        if found.is_session_file(norm, start_ts, end_ts) and at >= files.get(norm, ""):
-            files[norm] = at
-    projects = (home or Path.home()) / ".claude" / "projects"
-    for fp in list(files):
-        try:
-            parts = Path(os.path.abspath(fp)).relative_to(projects.absolute()).parts
-            if len(parts) >= 4 and parts[2] == "tool-results":
-                del files[fp]
-        except ValueError:
-            pass
-    work = sum(sec for a, b in zip(times, times[1:]) if 0 <= (sec := (b - a).total_seconds()) < 300)
-    name = custom_title or ai_title or prompts[0][:70]
-    head = (name + " " + " ".join(prompts[:3])).strip()
-    brief_chars = len(name) + sum(len(p[:300]) for p in prompts[:6]) + sum(len(p) for p in list(files)[:10])
-
-    return {
-        "id": path.stem,
-        "tool": "Claude",
-        "sub": False,
-        "parent": "",
-        "title": name,
-        "start": times[0].isoformat(),
-        "end": times[-1].isoformat(),
-        "minutes": round(work / 60),
-        "tokens": tokens,
-        "turns": len(prompts),
-        "model": model.replace("claude-", ""),
-        "last": " ".join(prompts[-1].split())[:160],
-        "brief_tokens": brief_chars // 3,
-        "full_tokens": chars // 3,
-        "files": [{"path": p, "at": a} for p, a in files.items()],
-        "urls": [{"url": u, "at": a} for u, a in list(urls.items())[-25:]],
-        "cwd": cwd,
-        "head": head,
-    }
+            if line.endswith("\n"):
+                log.feed(line)
+    return log.result()
 
 
 def scan_claude(home: Path, cache: dict) -> list[dict]:
