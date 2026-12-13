@@ -602,6 +602,71 @@ class HubUI(unittest.TestCase):
         self.assertEqual(self.js_dialogs, [])
         self.assertEqual(self.page_errors, [])
 
+    def test_motion(self):
+        page, row = self.page, self.row
+        page.emulate_media(reduced_motion="reduce")
+        row.press("Enter")
+        expect(row.locator("[data-chevron]")).to_have_css("transition-duration", "0s")
+        expect(page.get_by_role("tab", name="Tổng quan")).to_have_css("transition-duration", "0s")
+
+        # Check no-preference motion durations, drawer rapid open-close-open, Esc order, pin flash
+        page.emulate_media(reduced_motion="no-preference")
+        expect(row.locator("[data-chevron]")).to_have_css("transition-duration", "0.14s")
+        expect(page.get_by_role("tab", name="Tổng quan")).to_have_css("transition-duration", "0.18s")
+
+        # Pinning highlights newly pinned item for 600ms without animating unrelated rows
+        pin_btn = page.locator('tr.d button.pin[aria-pressed]').first
+        pin_btn.click()
+        expect(page.locator(".pins .item.pin-flash")).to_be_visible()
+        expect(page.locator(".pins .item.pin-flash")).to_have_css("animation-duration", "0.6s")
+
+        # Rapid open-close-open on viewer drawer preserves focus and Esc closes drawer before viewer
+        doc_btn = page.locator("tr.d .doc-name").first
+        doc_btn.click()
+        viewer = page.locator("dialog.viewer")
+        expect(viewer).to_be_visible()
+        expect(viewer.locator("iframe")).to_be_visible()
+        drawer_btn = viewer.get_by_role("button", name="Danh sách file", exact=True)
+        drawer_btn.click()
+        drawer_btn.click()
+        drawer_btn.click()
+        expect(viewer.locator(".vdrawer:not([hidden])")).to_be_visible()
+        expect(viewer.locator('.vdrawer button[aria-current="true"]')).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(viewer.locator(".vdrawer[hidden]")).to_be_attached()
+        expect(drawer_btn).to_be_focused()
+        expect(viewer).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(viewer).to_have_count(0)
+
+        # Desktop screenshot
+        screens = Path(__file__).resolve().parents[1] / ".superpowers/sdd/2026-12-13-hub-ui/screens"
+        screens.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(screens / "motion_desktop.png"))
+
+        # Touch target size >= 44px on touch devices and mobile screenshot without overflow
+        touch_ctx = self.browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True)
+        try:
+            tp = touch_ctx.new_page()
+            tp.goto(self.url)
+            tp.locator("nav button.proj", has_text="C-CodeX").click()
+            tp.locator('tr.s[data-id="aaa"]').click()
+            for sel in ('tr.d button[title="Chép đường dẫn"]', 'tr.d button.pin[aria-pressed]'):
+                box = tp.locator(sel).first.bounding_box()
+                self.assertGreaterEqual(box["width"], 44, sel)
+                self.assertGreaterEqual(box["height"], 44, sel)
+            tp.get_by_role("tab", name=re.compile(r"^Link")).click()
+            link_copy = tp.locator("#results .item button", has_text="Chép").first.bounding_box()
+            self.assertGreaterEqual(link_copy["width"], 44)
+            self.assertGreaterEqual(link_copy["height"], 44)
+            self.assertLessEqual(tp.evaluate("document.documentElement.scrollWidth - innerWidth"), 0)
+            tp.screenshot(path=str(screens / "motion_mobile.png"))
+        finally:
+            touch_ctx.close()
+
+        self.assertEqual(self.js_dialogs, [])
+        self.assertEqual(self.page_errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
