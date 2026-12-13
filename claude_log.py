@@ -37,7 +37,7 @@ def _text_of(content) -> str:
 
 def _work(times: list[float]) -> float:
     """Seconds between neighbouring sorted timestamps, leaving out pauses of 5 minutes or more."""
-    return sum(sec for a, b in zip(times, times[1:]) if 0 <= (sec := b - a) < 300)
+    return sum(sec for a, b in zip(times, times[1:]) if 0 <= (sec := round(b - a, 6)) < 300)
 
 
 class ClaudeLog:
@@ -200,7 +200,7 @@ class ClaudeLog:
                     del files[fp]
             except ValueError:
                 pass
-        # rounded to microseconds first, so float noise cannot flip a half minute
+        # float epoch noise is rounded away (per gap and here), so it cannot flip a half minute
         work = round(self.work_sec + _work(self.window), 6)
         name = self.custom_title or self.ai_title or self.first_prompts[0][:70]
         head = (name + " " + " ".join(self.first_prompts[:3])).strip()

@@ -100,8 +100,8 @@ class Time(unittest.TestCase):
         self.assertEqual(log.result()["minutes"], 4096)
 
     def test_float_epoch_noise_does_not_change_minutes(self):
-        # exactly 90 s of work, which float epoch subtraction sums to 89.9999998
-        secs = [0, 58.916, 1000.483, 1031.567]
+        # exactly 90 s of work in four runs, whose raw float gaps sum to 89.9999993
+        secs = [0.318, 60.347, 1000.173, 1007.05, 2000.532, 2005.995, 3000.63, 3018.261]
         self.assertEqual(fed(TALK + [tick(x) for x in secs]).result()["minutes"], 2)
 
 
