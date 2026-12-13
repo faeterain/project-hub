@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 
 import apply
 import build
+import regrouping
 import rules
 import scan
 import server
@@ -179,14 +180,7 @@ def _cmd_digest(home: Path, from_date: str | None, to_date: str | None, full: bo
 
     items: list[dict] = []
     est = 0
-    for s in data["sessions"]:
-        if s["sub"] or s["id"] in choices:
-            continue
-        day = s["end"][:10]
-        if from_date and day < from_date:
-            continue
-        if to_date and day > to_date:
-            continue
+    for s in regrouping.eligible(data["sessions"], choices, from_date or "", to_date or ""):
         prompts, log_path = _claude_prompts(home, s["id"]) if s["tool"] == "Claude" else ([], "")
         entry = {
             "id": s["id"],

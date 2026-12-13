@@ -15,6 +15,7 @@ import apply
 import build
 import listing
 import preview
+import regrouping
 import scan
 import store
 import watch
@@ -316,6 +317,18 @@ class _Handler(BaseHTTPRequestHandler):
                     cursor=_qs_first(qs, "cursor"),
                 )
                 self._send_json(200, {**res, "version": version})
+                return
+            if path == "/api/regroup-preview":
+                qs = parse_qs(urlsplit(self.path).query)
+                _, data = self.server.sync.current()
+                st = store.load(self.server.home)
+                res = regrouping.preview(
+                    data.get("sessions", []),
+                    st["choices"],
+                    _qs_first(qs, "from"),
+                    _qs_first(qs, "to"),
+                )
+                self._send_json(200, res)
                 return
         except watch.SyncUnavailableError as e:
             self._send_json(503, {"error": str(e)})

@@ -1034,34 +1034,69 @@ function filterBar(){
   if (pending) bar.append(el("button", {class:"apply", text:"Đưa " + pending + " thay đổi vào cây history", on:openApply}));
   return bar;
 }
-function openRegroup(){
-  var mine = DATA;
-  var list = mine;
-  var sum = function(k){ return list.reduce(function(a, s){ return a + s[k + "_tokens"]; }, 0); };
-  var dlg = el("dialog");
-  function opt(value, title, note, checked){
-    var r = el("input", {type:"radio", name:"mode", value:value}); r.checked = checked;
-    return el("label", {class:"opt"}, r, el("span", {text:title}), el("span", {class:"sub", text:note}));
+function openRegroup(e){
+  var focus = describeFocus((e && e.currentTarget) || document.activeElement);
+  var dlg = el("dialog", {"aria-label":"Gom nhóm lại bằng agent"});
+  var briefNote = el("span", {class:"sub", text:"Đang tính ước tính…"});
+  var fullNote = el("span", {class:"sub", text:"Đang tính ước tính…"});
+  function opt(value, title, noteEl, checked){
+    var r = el("input", {type:"radio", name:"mode", value:value});
+    r.checked = checked;
+    r.onchange = function(){ mode = value; };
+    return el("label", {class:"opt"}, r, el("span", {text:title}), noteEl);
   }
+  var mode = "brief", reqSeq = 0;
   var from = el("input", {type:"date", "aria-label":"Đọc từ ngày"}), to = el("input", {type:"date", "aria-label":"Đọc đến ngày"});
   from.value = state.from; to.value = state.to;
-  var count = el("div"), opts = el("div");
-  function update(){
-    var keep = {from:state.from, to:state.to}; state.from = from.value; state.to = to.value;
-    list = mine.filter(function(s){ return inRange(s.start, s.end); });
-    state.from = keep.from; state.to = keep.to;
-    count.textContent = ""; count.append(el("p", {text:"Agent sẽ đọc " + list.length + " phiên trong khoảng này."}));
-    opts.textContent = "";
-    opts.append(opt("brief", "Đọc tóm tắt từng phiên (nên dùng)", "Khoảng " + tok(sum("brief")) + " token. Phiên nào chưa rõ mới đọc kỹ.", true),
-      opt("full", "Đọc toàn bộ nội dung", "Khoảng " + tok(sum("full")) + " token. Chậm và tốn quota.", false));
+  var count = el("div"), errBox = el("div", {role:"alert"});
+  var copyBtn = el("button", {class:"primary", text:"Chép lệnh", disabled:true, on:function(){
+    var cmd = "/project-hub gom" + (from.value ? " --from " + from.value : "") + (to.value ? " --to " + to.value : "") + (mode === "full" ? " --full" : "");
+    copy(cmd, copyBtn);
+  }});
+  var opts = el("div", {},
+    opt("brief", "Đọc tóm tắt từng phiên (nên dùng)", briefNote, true),
+    opt("full", "Đọc toàn bộ nội dung", fullNote, false));
+  async function update(){
+    errBox.textContent = "";
+    var seq = ++reqSeq;
+    if (from.value && to.value && from.value > to.value) {
+      copyBtn.disabled = true;
+      count.textContent = "";
+      count.append(el("p", {text:"Khoảng ngày chưa hợp lệ trên mọi project."}));
+      briefNote.textContent = "Hãy chỉnh lại ngày bắt đầu và kết thúc.";
+      fullNote.textContent = "Hãy chỉnh lại ngày bắt đầu và kết thúc.";
+      errBox.textContent = "Từ ngày không được lớn hơn đến ngày.";
+      return;
+    }
+    copyBtn.disabled = true;
+    count.textContent = "";
+    count.append(el("p", {text:"Đang tính số phiên trên mọi project (theo ngày UTC)…"}));
+    var qs = new URLSearchParams();
+    if (from.value) qs.set("from", from.value);
+    if (to.value) qs.set("to", to.value);
+    try {
+      var res = await api("/api/regroup-preview?" + qs.toString());
+      if (!dlg.open || seq !== reqSeq) return;
+      var unknownNote = res.unknown_count ? " (" + res.unknown_count + " phiên thiếu ước tính token)" : "";
+      count.textContent = "";
+      count.append(el("p", {text:"Agent sẽ đọc " + res.count + " phiên chưa gán trên mọi project trong khoảng UTC này" + (res.unknown_count ? ", trong đó có " + res.unknown_count + " phiên thiếu dữ liệu ước tính token." : ".")}));
+      briefNote.textContent = "Khoảng " + tok(res.brief_tokens) + " token" + unknownNote + ". Phiên nào chưa rõ mới đọc kỹ.";
+      fullNote.textContent = "Khoảng " + tok(res.full_tokens) + " token" + unknownNote + ". Chậm và tốn quota.";
+      copyBtn.disabled = false;
+    } catch (err) {
+      if (!dlg.open || seq !== reqSeq) return;
+      errBox.textContent = "Không tính được phạm vi gom nhóm: " + (err && err.message ? err.message : "Lỗi kết nối");
+    }
   }
-  from.onchange = to.onchange = update; update();
+  from.onchange = to.onchange = update;
   dlg.append(el("h2", {text:"Gom nhóm lại bằng agent"}),
-    el("div", {class:"range", style:"margin-top:14px"}, el("span", {text:"Từ"}), from, el("span", {text:"đến"}), to, el("span", {text:"(để trống là tất cả)"})),
-    count, opts,
-    el("div", {class:"row-actions", style:"margin-top:14px"}, el("button", {class:"primary", text:"Chép lệnh", on:function(){ var cmd = "/project-hub gom" + (from.value ? " --from " + from.value : "") + (to.value ? " --to " + to.value : "") + (dlg.querySelector('input[name="mode"]:checked').value === "full" ? " --full" : ""); copy(cmd, this); }}), el("button", {text:"Đóng", on:function(){ dlg.close(); }})));
-  dlg.onclose = function(){ onDialogClose(dlg); dlg.remove(); maybeFlush(); };
+    el("p", {class:"sub", style:"margin:6px 0 0", text:"Áp dụng cho mọi project (loại phiên đã gán và sub-agent). Ngày được tính theo UTC."}),
+    el("div", {class:"range", style:"margin-top:14px"}, el("span", {text:"Từ (UTC)"}), from, el("span", {text:"đến (UTC)"}), to, el("span", {text:"(để trống là tất cả)"})),
+    count, errBox, opts,
+    el("div", {class:"row-actions", style:"margin-top:14px"}, copyBtn, el("button", {type:"button", text:"Đóng", on:function(){ dlg.close(); }})));
+  dlg.onclose = function(){ onDialogClose(dlg); dlg.remove(); restoreFocus(focus); maybeFlush(); };
   document.body.append(dlg); dlg.showModal(); mountToast();
+  update();
 }
 function validateFolderName(name, excludeId, created){
   if (!name) return "Hãy nhập tên thư mục.";

@@ -1,15 +1,20 @@
+import contextlib
+import io
 import json
 import re
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
+import hub
 import server
 import store
-from tests.fake_home import make_home
+from tests.fake_home import make_home, write_jsonl
 
 
 class HubUI(unittest.TestCase):
@@ -350,6 +355,139 @@ class HubUI(unittest.TestCase):
 
         self.assertEqual(js_dialogs, [])
         self.assertEqual(page_errors, [])
+        self.assertEqual(self.js_dialogs, [])
+        self.assertEqual(self.page_errors, [])
+
+    def test_regroup(self):
+        # Cross-day / UTC+7 midnight session: 2026-12-10T18:00:00Z == 2026-12-11T01:00:00+07:00
+        write_jsonl(
+            self.home / ".claude/projects/p/midnight.jsonl",
+            [
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-10T16:30:00Z",
+                    "cwd": "/somewhere/else",
+                    "message": {"role": "user", "content": "Phiên qua nửa đêm"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-10T18:00:00Z",
+                    "message": {
+                        "id": "mm1",
+                        "model": "claude-sonnet-4-6",
+                        "usage": {"input_tokens": 20, "output_tokens": 10},
+                        "content": [{"type": "text", "text": "xong"}],
+                    },
+                },
+            ],
+        )
+        # Mark bbb as already assigned in choices so it must be excluded from both digest and preview
+        store.update(self.home, lambda st: st["choices"].__setitem__("bbb", "C-CodeX"))
+        self.srv.sync.invalidate()
+
+        def run_digest(frm=None, to=None, full=False):
+            buf = io.StringIO()
+            args = ["--home", str(self.home), "digest"]
+            if frm:
+                args.extend(["--from", frm])
+            if to:
+                args.extend(["--to", to])
+            if full:
+                args.append("--full")
+            with contextlib.redirect_stdout(buf):
+                hub.main(args)
+            return json.loads(buf.getvalue())
+
+        def get_preview(frm="", to="", token="t0ken"):
+            req = urllib.request.Request(
+                f"{self.url}api/regroup-preview?from={frm}&to={to}",
+                headers={"X-Hub-Token": token},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        # Auth token is enforced on /api/regroup-preview
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            get_preview(token="wrong")
+        self.assertEqual(ctx.exception.code, 403)
+
+        # Preview must not read prompts from logs
+        orig_prompts = hub._claude_prompts
+        hub._claude_prompts = lambda *_a, **_kw: self.fail("_claude_prompts called during preview")
+        try:
+            # Preview matches CLI digest across full range and midnight UTC+7 boundary
+            for frm, to in (("", ""), ("2026-12-10", "2026-12-10"), ("2026-12-11", "2026-12-11")):
+                prev = get_preview(frm, to)
+                if frm == "2026-12-10":
+                    self.assertEqual(prev["unknown_count"], 0)
+                elif frm == "2026-12-11":
+                    self.assertEqual(prev["unknown_count"], 1)  # agy-1 on 2026-12-11 (codex-main is 2025-12-11)
+                else:
+                    self.assertEqual(prev["unknown_count"], 2)  # codex-main and agy-1 lack estimates
+        finally:
+            hub._claude_prompts = orig_prompts
+
+        for frm, to in (("", ""), ("2026-12-10", "2026-12-10"), ("2026-12-11", "2026-12-11")):
+            d_brief = run_digest(frm or None, to or None, full=False)
+            d_full = run_digest(frm or None, to or None, full=True)
+            prev = get_preview(frm, to)
+            self.assertEqual(prev["count"], len(d_brief["sessions"]))
+            self.assertEqual(prev["brief_tokens"], d_brief["estimated_tokens"])
+            self.assertEqual(prev["full_tokens"], d_full["estimated_tokens"])
+            ids = {s["id"] for s in d_brief["sessions"]}
+            self.assertNotIn("bbb", ids)
+            self.assertNotIn("agent-sub1", ids)
+            self.assertNotIn("codex-child", ids)
+            if frm == "2026-12-10":
+                self.assertEqual(ids, {"midnight"})
+            elif frm == "2026-12-11":
+                self.assertNotIn("midnight", ids)
+                self.assertIn("agy-1", ids)
+            else:
+                self.assertIn("midnight", ids)
+
+        # UI: explicit mọi project, UTC, missing estimates, keeps mode across date change, discards stale replies, disables copy on reversed dates/loading
+        page, row = self.page, self.row
+        page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true})")
+        page.get_by_text("Gom nhóm lại bằng agent", exact=True).click()
+        dlg = page.get_by_role("dialog")
+        expect(dlg).to_be_visible()
+        expect(dlg).to_contain_text("mọi project")
+        expect(dlg).to_contain_text("UTC")
+        expect(dlg).to_contain_text("2 phiên thiếu")
+
+        # Select full mode, then change dates and verify --full is preserved
+        dlg.locator('input[name="mode"][value="full"]').check()
+        held = []
+        def hold_first_preview(route):
+            if "from=2026-12-10" in route.request.url and not held:
+                held.append(route)
+            else:
+                route.continue_()
+
+        page.route("**/api/regroup-preview?*", hold_first_preview)
+        copy_btn = dlg.get_by_role("button", name="Chép lệnh", exact=True)
+        with page.expect_request(lambda r: "from=2026-12-10" in r.url):
+            dlg.get_by_label("Đọc từ ngày").fill("2026-12-10")
+        expect(copy_btn).to_be_disabled()
+        dlg.get_by_label("Đọc đến ngày").fill("2026-12-10")
+        expect(dlg).to_contain_text("1 phiên")
+        expect(copy_btn).to_be_enabled()
+        # Release older in-flight reply and verify newer 1-session count is kept
+        held[0].fulfill(status=200, content_type="application/json", body=json.dumps({"count": 99, "brief_tokens": 99000, "full_tokens": 99000, "unknown_count": 0}))
+        page.wait_for_timeout(150)
+        expect(dlg).to_contain_text("1 phiên")
+        expect(dlg).not_to_contain_text("99 phiên")
+        page.unroute("**/api/regroup-preview?*", hold_first_preview)
+
+        expect(dlg.locator('input[name="mode"][value="full"]')).to_be_checked()
+        copy_btn.click()
+        expect(dlg.locator("[readonly]")).to_have_value("/project-hub gom --from 2026-12-10 --to 2026-12-10 --full")
+
+        # Reversed dates disable copy button and show alert
+        dlg.get_by_label("Đọc từ ngày").fill("2026-12-12")
+        expect(copy_btn).to_be_disabled()
+        expect(dlg.get_by_role("alert")).to_be_visible()
         self.assertEqual(self.js_dialogs, [])
         self.assertEqual(self.page_errors, [])
 
