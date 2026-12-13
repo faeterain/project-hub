@@ -124,6 +124,126 @@ def check_slides(browser, url, decks, opened, out) -> None:
     print("slides ok")
 
 
+def check_viewer_stale(browser, url, home, srv, out) -> None:
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    errors, stamps = [], []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.on("request", lambda r: stamps.append(r.url) if "/api/file-stamp?" in r.url else None)
+    page.add_init_script("window.HUB_POLL_MS = 300")
+    plan = home / "Work/CCodex/plan.md"
+    original = plan.read_bytes()
+    original_renames = store.load(home)["renames"].copy()
+    broken = home / "Work/CCodex/broken.pptx"
+    original_deck = broken.read_bytes()
+
+    def tick():
+        for _ in range(2):
+            with page.expect_response(lambda r: r.url.endswith("/api/version"), timeout=5000):
+                pass
+
+    def open_doc(name):
+        page.evaluate("""name => {
+            const f = DATA.flatMap(s => s.files || []).find(f => f.path.endsWith('/' + name));
+            if (!f) throw new Error('Missing listed document');
+            openViewer(f);
+        }""", name)
+        page.wait_for_selector("dialog.viewer[open]")
+
+    try:
+        page.goto(url)
+        page.wait_for_selector("nav button")
+        open_doc("plan.md")
+        frame = page.frame_locator("dialog.viewer iframe")
+        frame.locator("h1").wait_for()
+        src = page.locator("dialog.viewer iframe").get_attribute("src")
+        plan.write_text("# Nội dung mới\n", encoding="utf-8")
+        store.update(home, lambda x: x["renames"].__setitem__("bbb", "Stale viewer sync"))
+        srv.sync.invalidate()
+        tick()
+        page.wait_for_selector("dialog.viewer #toast:has-text('Tài liệu đã đổi')")
+        page.wait_for_function("pendingData && pendingData.sessions.some(s => s.title === 'Stale viewer sync')")
+        assert page.locator("dialog.viewer #toast:has-text('Tài liệu đã đổi')").count() == 1
+        assert page.locator("dialog.viewer iframe").get_attribute("src") == src, "viewer reloaded automatically"
+        assert frame.locator("h1").inner_text() == "Plan"
+        assert not page.evaluate(CONTRAST), "low contrast in document toast"
+        page.screenshot(path=f"{out}/viewer_stale.png")
+        page.locator("#toast button[aria-label='Đóng thông báo']").click()
+        tick()
+        assert page.locator("#toast:has-text('Tài liệu đã đổi')").count() == 0, "dismissed stamp repeated"
+        plan.write_text("# Bản mới tiếp theo\n", encoding="utf-8")
+        tick()
+        page.wait_for_selector("#toast:has-text('Tài liệu đã đổi')")
+        page.locator("#toast button:has-text('Tải lại')").click()
+        frame.locator("h1", has_text="Bản mới tiếp theo").wait_for()
+        assert page.locator("dialog.viewer iframe").get_attribute("src") != src
+
+        # Failed stamp requests stay silent
+        page.route("**/api/file-stamp?*", lambda r: r.fulfill(status=500, json={"error": "test"}))
+        tick()
+        assert page.locator("#toast:has-text('Tài liệu đã đổi')").count() == 0
+        page.unroute("**/api/file-stamp?*")
+
+        # An older preview reply cannot replace a newer reload
+        plan.write_text("# Kiểm tra thứ tự tải\n", encoding="utf-8")
+        tick()
+        page.wait_for_selector("#toast:has-text('Tài liệu đã đổi')")
+        page.evaluate("""() => {
+            window.__reloadDoc = document.querySelector('#toast button.primary').onclick;
+            const orig = window.fetch;
+            let hold = true;
+            window.fetch = async (u, opts) => {
+                const r = await orig(u, opts);
+                if (hold && String(u) === '/api/view') {
+                    hold = false;
+                    return new Promise(resolve => { window.__releaseView = () => resolve(r); });
+                }
+                return r;
+            };
+            window.__reloadDoc();
+        }""")
+        page.wait_for_function("typeof window.__releaseView === 'function'")
+        page.evaluate("window.__reloadDoc()")
+        frame.locator("h1", has_text="Kiểm tra thứ tự tải").wait_for()
+        newest = page.locator("dialog.viewer iframe").get_attribute("src")
+        page.evaluate("window.__releaseView()")
+        tick()
+        assert page.locator("dialog.viewer iframe").get_attribute("src") == newest, "older preview replaced newer reply"
+        page.locator("dialog.viewer button:has-text('Đóng')").click()
+        page.wait_for_selector("dialog.viewer", state="detached")
+        before = len(stamps)
+        tick()
+        tick()
+        assert len(stamps) == before, "stamp polling continued after close"
+
+        open_doc("broken.pptx")
+        page.wait_for_selector("dialog.viewer .vnote", timeout=15000)
+        page.frame_locator("dialog.viewer iframe").get_by_text("quick look version").wait_for()
+        shutil.copyfile(FIXTURE, broken)
+        tick()
+        page.wait_for_selector("#toast:has-text('Tài liệu đã đổi')")
+        page.locator("#toast button:has-text('Tải lại')").click()
+        page.wait_for_selector("dialog.viewer .vnote", state="detached")
+        page.frame_locator("dialog.viewer iframe").get_by_text("Slide một").first.wait_for(timeout=15000)
+        page.locator("dialog.viewer button:has-text('Đóng')").click()
+        page.wait_for_selector("dialog.viewer", state="detached")
+        before = len(stamps)
+        tick()
+        assert len(stamps) == before, "deck stamp polling continued after close"
+        assert not errors, errors
+    finally:
+        page.close()
+        plan.write_bytes(original)
+        broken.write_bytes(original_deck)
+        def restore_title(st):
+            if "bbb" in original_renames:
+                st["renames"]["bbb"] = original_renames["bbb"]
+            else:
+                st["renames"].pop("bbb", None)
+        store.update(home, restore_title)
+        srv.sync.invalidate()
+    print("viewer stale ok")
+
+
 def check_sync(browser, url, home, srv, out) -> None:
     page = browser.new_page(viewport={"width": 1280, "height": 500})
     errors, alerts, external, loads = [], [], [], []
@@ -643,6 +763,7 @@ def main(out: str) -> None:
                     assert not (errors or alerts or external or low) and over <= 0
                     page.close()
                 check_slides(browser, url, decks, opened, out)
+                check_viewer_stale(browser, url, home, srv, out)
                 check_sync(browser, url, home, srv, out)
                 browser.close()
         finally:

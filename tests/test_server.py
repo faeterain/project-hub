@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+from urllib.parse import quote
 
 import build
 import hub
@@ -75,6 +76,47 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.opened, [])
         self.assertEqual(self.post("/api/open", {"path": doc_path})[0], 200)
         self.assertEqual(self.opened, [doc_path])
+
+    def test_file_stamp_returns_mtime_and_size(self):
+        path = self.home / "Work/CCodex/plan.md"
+        stamp = path.stat()
+        status, body = self.get("/api/file-stamp?path=" + quote(str(path)))
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"mtime_ns": stamp.st_mtime_ns, "size": stamp.st_size})
+        self.assertIs(type(body["mtime_ns"]), int)
+        self.assertIs(type(body["size"]), int)
+
+    def test_file_stamp_unlisted_is_404(self):
+        unlisted = self.home / "unlisted.md"
+        unlisted.write_text("secret", encoding="utf-8")
+        missing = self.home / "Work/CCodex/plan.md"
+        missing.unlink()
+        for path in (unlisted, missing):
+            self.assertEqual(self.get("/api/file-stamp?path=" + quote(str(path))),
+                             (404, {"error": "Không tìm thấy file trong danh sách"}))
+
+    def test_file_stamp_requires_token(self):
+        path = "/api/file-stamp?path=" + quote(str(self.home / "Work/CCodex/plan.md"))
+        for token in (None, "wrong"):
+            self.assertEqual(self.get(path, token=token)[0], 403)
+        self.assertEqual(self.get(path, host="evil.test")[0], 403)
+
+    def test_folder_assign_requires_folder_id(self):
+        fid = self.post("/api/folder", {"op": "create", "name": "One"})[1]["id"]
+        self.post("/api/folder", {"op": "assign", "project": "C-CodeX", "folder_id": fid})
+        self.assertEqual(self.post("/api/folder", {"op": "assign", "project": "C-CodeX"})[0], 400)
+        self.assertEqual(store.load(self.home)["folders"][0]["projects"], ["C-CodeX"])
+
+    def test_folder_assign_strips_project(self):
+        f1 = self.post("/api/folder", {"op": "create", "name": "One"})[1]["id"]
+        f2 = self.post("/api/folder", {"op": "create", "name": "Two"})[1]["id"]
+        for fid in (f1, f2, f2):
+            self.assertEqual(self.post("/api/folder", {
+                "op": "assign", "project": "  C-CodeX  ", "folder_id": fid})[0], 200)
+        self.assertEqual([f["projects"] for f in store.load(self.home)["folders"]], [[], ["C-CodeX"]])
+        self.assertEqual(self.post("/api/folder", {
+            "op": "assign", "project": " C-CodeX ", "folder_id": None})[0], 200)
+        self.assertEqual([f["projects"] for f in store.load(self.home)["folders"]], [[], []])
 
     def test_bad_body(self):
         self.assertEqual(self.post("/api/rename", {"id": "aaa"})[0], 400)
@@ -178,6 +220,7 @@ class ServerTests(unittest.TestCase):
                 "/api/session/aaa",
                 "/api/docs",
                 "/api/links",
+                "/api/file-stamp?path=/tmp/doc.md",
             ):
                 status, body = self.get(path)
                 self.assertEqual(status, 503, path)

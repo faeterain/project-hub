@@ -84,6 +84,19 @@ class StoreLockTests(unittest.TestCase):
         self.assertEqual(store.load(self.home)["projects"], ["Saved"])
         self.assertTrue(any(f.read_text(encoding="utf-8") == "{corrupt" for f in path.parent.glob("data.json.broken*")))
 
+    def test_load_filters_malformed_folders(self):
+        valid = {"id": "one", "name": "Work", "projects": ["Alpha"]}
+        junk = [None, 1, "bad", [], {}, {"id": 1, "name": "x", "projects": []},
+                {"id": "x", "name": None, "projects": []},
+                {"id": "x", "name": "x", "projects": "Alpha"},
+                {"id": "x", "name": "x", "projects": ["Alpha", 1]}]
+        path = store.data_dir(self.home) / "data.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"folders": junk + [valid]}), encoding="utf-8")
+        self.assertEqual(store.load(self.home)["folders"], [valid])
+        store.update(self.home, lambda st: st["folders"][0].update(name="Office"))
+        self.assertEqual(store.load(self.home)["folders"], [{**valid, "name": "Office"}])
+
     def test_load_old_store_has_empty_folders(self):
         path = store.data_dir(self.home) / "data.json"
         path.parent.mkdir(parents=True, exist_ok=True)

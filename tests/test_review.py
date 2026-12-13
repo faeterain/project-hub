@@ -100,7 +100,7 @@ class ReviewTests(unittest.TestCase):
         handler.path = '/api/open'
         handler.headers = {'Host': '127.0.0.1:1234', 'X-Hub-Token': 'abc'}
         handler.server = SimpleNamespace(server_address=('127.0.0.1', 1234), token='abc', home=self.home,
-            last_data={'sessions': [{'files': [{'path': str(link)}]}]}, data_lock=__import__('threading').Lock(), opener=lambda p: self.fail('opened executable'))
+            sync=SimpleNamespace(current=lambda: (1, {'sessions': [{'files': [{'path': str(link)}]}]})), opener=lambda p: self.fail('opened executable'))
         handler._read_json = lambda: {'path': str(link)}
         responses = []
         handler._send_json = lambda code, data: responses.append(code)

@@ -48,6 +48,12 @@ def load(home: Path) -> dict:
             val = raw.get(k)
             if isinstance(val, type(default)):
                 out[k] = val
+        out["folders"] = [
+            f for f in out["folders"]
+            if isinstance(f, dict) and isinstance(f.get("id"), str)
+            and isinstance(f.get("name"), str) and isinstance(f.get("projects"), list)
+            and all(isinstance(p, str) for p in f["projects"])
+        ]
         return out
 
 

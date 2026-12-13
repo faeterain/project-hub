@@ -1,6 +1,7 @@
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -95,7 +96,8 @@ def _folder_op(home: Path, body: dict) -> dict:
         fid = body.get("folder_id")
         if not isinstance(proj, str) or not proj.strip() or len(proj) > 120:
             raise _FolderError(400, "Expected project (1 to 120 chars)")
-        if fid is not None and not isinstance(fid, str):
+        proj = proj.strip()
+        if "folder_id" not in body or (fid is not None and not isinstance(fid, str)):
             raise _FolderError(400, "Expected folder_id (str or null)")
 
         def _assign(st: dict) -> None:
@@ -151,8 +153,6 @@ class _HubServer(ThreadingHTTPServer):
         self.opener = opener
         self.quicklook = quicklook
         self.to_png = to_png
-        self.last_data: dict | None = None
-        self.data_lock = threading.Lock()
         self.sync = watch.SyncState(home)
         self.tickets: dict[str, Path] = {}
         self.tickets_lock = threading.Lock()
@@ -231,6 +231,18 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"app": "project-hub"})
             return
         try:
+            if path == "/api/file-stamp":
+                fp = _qs_first(parse_qs(urlsplit(self.path).query), "path")
+                if self._is_allowed_doc(fp):
+                    try:
+                        stamp = os.stat(fp)
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        self._send_json(200, {"mtime_ns": stamp.st_mtime_ns, "size": stamp.st_size})
+                        return
+                self._send_json(404, {"error": "Không tìm thấy file trong danh sách"})
+                return
             if path == "/api/version":
                 self._send_json(200, self.server.sync.version_status())
                 return
@@ -245,8 +257,6 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/api/data":
                 version, data = self.server.sync.current()
                 payload = {**data, "version": version}
-                with self.server.data_lock:
-                    self.server.last_data = payload
                 self._send_json(200, payload)
                 return
             if path == "/api/sessions":
@@ -318,14 +328,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def _is_allowed_doc(self, fp: str) -> bool:
-        sync = getattr(self.server, "sync", None)
-        if sync is not None:
-            _, data = sync.current()
-        else:
-            with self.server.data_lock:
-                data = self.server.last_data
-        if data is None:
-            return False
+        _, data = self.server.sync.current()
         allowed = {
             f["path"]
             for s in data.get("sessions", [])

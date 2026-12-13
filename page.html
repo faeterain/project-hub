@@ -382,25 +382,60 @@ function openViewer(f){
     el("div", {class:"vhead"}, el("div", {}, el("h2", {class:"clip", text:name}), el("div", {class:"sub clip", text:f.short})),
       el("button", {text:"Mở bằng app", on:openInApp}), close),
     body);
-  var timer, onMessage;
+  var timer, onMessage, stampTimer, viewSeq = 0, loadedStamp = null, stampBusy = false, loading = false;
+  var notifiedStamps = new Set();
+  async function fileStamp(){
+    try { return await api("/api/file-stamp?path=" + encodeURIComponent(f.path), undefined, 10000); }
+    catch (e) { return null; }
+  }
+  function stampKey(s){ return s ? s.mtime_ns + ":" + s.size : null; }
+  async function checkStamp(){
+    if (!dlg.open || loading || stampBusy || syncStopped) return;
+    stampBusy = true;
+    var seq = viewSeq;
+    try {
+      var stamp = stampKey(await fileStamp());
+      if (!dlg.open || seq !== viewSeq || !stamp) return;
+      if (!loadedStamp) { loadedStamp = stamp; return; }
+      if (stamp === loadedStamp || notifiedStamps.has(stamp)) return;
+      notifiedStamps.add(stamp);
+      showToast("Tài liệu đã đổi", [{text:"Tải lại", on:reload}], "doc");
+    } finally { stampBusy = false; }
+  }
+  function reload(){
+    stopWaiting();
+    dlg.querySelectorAll(".vnote").forEach(function(n){ n.remove(); });
+    hideToast("doc");
+    load(false);
+  }
   function stopWaiting(){ clearTimeout(timer); removeEventListener("message", onMessage); }
   function say(text, role){ body.textContent = ""; body.append(el("p", {class:"sub", role:role, text:text})); }
   // closing frees the viewer's memory once the real app has the file
   function openInApp(){
     api("/api/open", {path:f.path}).then(function(){ dlg.close(); }).catch(function(e){ alert("Không mở được tài liệu: " + e.message); });
   }
-  function load(fallback){
-    api("/api/view", {path:f.path, fallback:fallback}).then(function(r){
-      if (!dlg.open) return;
+  async function load(fallback){
+    var seq = ++viewSeq;
+    loading = true;
+    try {
+      var stamp = stampKey(await fileStamp());
+      if (!dlg.open || seq !== viewSeq) return;
+      var r = await api("/api/view", {path:f.path, fallback:fallback});
+      if (!dlg.open || seq !== viewSeq) return;
+      loadedStamp = stamp;
       var frame = {src:r.url, title:name};
-      // a PDF viewer does not start inside a sandboxed frame; every other kind stays isolated
+      // Keep document scripts isolated
       if (r.kind !== "pdf") frame.sandbox = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
       var view = r.kind === "image" ? el("img", {src:r.url, alt:name}) : el("iframe", frame);
       body.textContent = "";
       if (fallback) dlg.insertBefore(el("p", {class:"vnote sub", role:"status", text:"Đang xem bản dự phòng (Quick Look), màu và chi tiết có thể khác."}), body);
       body.append(view);
       if (r.kind === "slides") awaitSlides(view);
-    }).catch(function(e){ say("Không xem được: " + e.message, "alert"); });
+    } catch (e) {
+      if (dlg.open && seq === viewSeq) say("Không xem được: " + e.message, "alert");
+    } finally {
+      if (seq === viewSeq) loading = false;
+    }
   }
   function awaitSlides(view){
     // dialog.close() fires its event later, so a message or the timer can still land after closing
@@ -413,9 +448,10 @@ function openViewer(f){
     addEventListener("message", onMessage);
     timer = setTimeout(useFallback, 20000);
   }
-  dlg.onclose = function(){ stopWaiting(); onDialogClose(dlg); dlg.remove(); maybeFlush(); };
+  dlg.onclose = function(){ ++viewSeq; clearInterval(stampTimer); stopWaiting(); onDialogClose(dlg); dlg.remove(); maybeFlush(); };
   document.body.append(dlg); dlg.showModal(); mountToast(); close.focus();
   load(false);
+  stampTimer = setInterval(checkStamp, POLL_MS);
 }
 function fileItem(f, canMark){
   var act = el("span", {class:"act"}, urlButton(f), pinButton(f));
