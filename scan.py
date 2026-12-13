@@ -7,7 +7,7 @@ import tempfile
 
 from claude_log import DOC_EXTS, PROMPT_SKIP, REMINDER_RE, TOKEN_KEYS, URL_RE, URL_SKIP_RE, _TS_RE, ClaudeLog, _iso_utc, _text_of
 
-CACHE_VERSION = 6  # bump when parsing changes, so cached sessions are parsed again
+CACHE_VERSION = 7  # bump when parsing changes, so cached sessions are parsed again
 
 
 def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
@@ -48,7 +48,7 @@ def open_ro(path: Path) -> sqlite3.Connection:
         con.execute("select 1 from sqlite_master limit 1")  # fails here, not later, if the -shm cannot be used
         return con
     except sqlite3.OperationalError:
-        # shortcut: checkpointed data only, but never locks; used when the -shm file is unavailable
+        # shortcut: checkpointed data only when -shm is unavailable, never locks
         return sqlite3.connect(f"file:{path}?immutable=1", uri=True)
 
 

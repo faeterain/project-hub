@@ -22,6 +22,13 @@ class ClaudeScan(unittest.TestCase):
         self.assertEqual([Path(f["path"]).name for f in s["files"]], ["plan.md"])
         self.assertEqual(s["urls"][0]["url"], "https://github.com/obra/superpowers")
         self.assertTrue(s["files"][0]["at"])
+        self.assertEqual(
+            s["usage"],
+            {"claude-sonnet-4-6": {"input": 100, "output": 50, "cache_read": 0, "cache_write": 0}},
+        )
+
+    def test_cache_version_is_7(self):
+        self.assertEqual(scan.CACHE_VERSION, 7)
 
 
     def test_cut_off_last_line_is_skipped(self):

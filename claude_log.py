@@ -1,7 +1,7 @@
 """Resumable parser for one Claude Code main session log."""
 
 import bisect
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,14 @@ URL_SKIP_RE = re.compile(r"localhost|127\.0\.0\.1|example\.|schemas?\.|definite\
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 _TS_RE = re.compile(r'\{"type":"api-request","sessionId":"[^"\\]*","id":"[^"\\]*","timestamp":"([^"\\]+)",')
 TIME_WINDOW = 2048
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_US = timedelta(microseconds=1)
+_USAGE_FIELDS = (
+    ("input", "input_tokens"),
+    ("output", "output_tokens"),
+    ("cache_read", "cache_read_input_tokens"),
+    ("cache_write", "cache_creation_input_tokens"),
+)
 
 
 def _iso_utc(ts: str) -> datetime | None:
@@ -35,9 +43,21 @@ def _text_of(content) -> str:
     return " ".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
 
 
-def _work(times: list[float]) -> float:
-    """Seconds between neighbouring sorted timestamps, leaving out pauses of 5 minutes or more."""
-    return sum(sec for a, b in zip(times, times[1:]) if 0 <= (sec := round(b - a, 6)) < 300)
+def _work(times: list[int]) -> int:
+    """Microseconds between neighbouring sorted timestamps, leaving out pauses of 5 minutes or more."""
+    return sum(gap for a, b in zip(times, times[1:]) if 0 <= (gap := b - a) < 300_000_000)
+
+
+def _copy_state(items) -> dict:
+    out = {}
+    for k, v in items:
+        if isinstance(v, list):
+            out[k] = v.copy()
+        elif isinstance(v, dict):
+            out[k] = {ik: iv.copy() if isinstance(iv, dict) else iv for ik, iv in v.items()}
+        else:
+            out[k] = v
+    return out
 
 
 class ClaudeLog:
@@ -54,37 +74,37 @@ class ClaudeLog:
         self.files: dict[str, str] = {}
         self.urls: dict[str, str] = {}
         self.candidates: dict[str, str] = {}
-        self.min_t: float | None = None
-        self.max_t: float | None = None
-        self.work_sec = 0.0
-        self.window: list[float] = []
+        self.min_t: int | None = None
+        self.max_t: int | None = None
+        self.work_us = 0
+        self.window: list[int] = []
         self.evicted = False
+        self.usage: dict[str, dict[str, int]] = {}
 
     def to_state(self) -> dict:
-        state = {k: v.copy() if isinstance(v, (list, dict)) else v for k, v in vars(self).items() if k not in ("home", "session_id")}
+        state = _copy_state((k, v) for k, v in vars(self).items() if k not in ("home", "session_id"))
         state["seen"] = list(self.seen)
         return state
 
     @classmethod
     def from_state(cls, state: dict, home: Path | None, session_id: str) -> "ClaudeLog":
         log = cls(home, session_id)
-        vars(log).update({k: v.copy() if isinstance(v, (list, dict)) else v for k, v in state.items()})
+        vars(log).update(_copy_state(state.items()))
         log.seen = set(state["seen"])
         return log
 
-    def _add_time(self, t: float) -> None:
+    def _add_time(self, t: int) -> None:
         if self.min_t is None:
             self.min_t = self.max_t = t
         else:
             self.min_t, self.max_t = min(self.min_t, t), max(self.max_t, t)
-        # shortcut: only the last TIME_WINDOW timestamps stay sorted, so a later one that is older than all of them
-        # adds no work time; real logs never displaced more than 417 positions, widen the window if they do
+        # shortcut: keeps only the last TIME_WINDOW sorted timestamps, widen if logs ever displace more than 417 positions
         if self.evicted and t < self.window[0]:
             return
         bisect.insort(self.window, t)
         if len(self.window) > TIME_WINDOW:
             oldest = self.window.pop(0)
-            self.work_sec += _work([oldest, self.window[0]])
+            self.work_us += _work([oldest, self.window[0]])
             self.evicted = True
 
     def _add_prompt(self, text: str) -> None:
@@ -129,7 +149,7 @@ class ClaudeLog:
         if isinstance(ts_raw, str) and ts_raw:
             dt = _iso_utc(ts_raw)
             if dt is not None:
-                self._add_time(dt.timestamp())
+                self._add_time((dt - _EPOCH) // _US)
                 self.last_ts = dt.isoformat()
 
         # a message typed while Claude was working is stored as a queued_command, not a user record
@@ -166,8 +186,14 @@ class ClaudeLog:
             if mid is None or mid not in self.seen:
                 if mid is not None:
                     self.seen.add(mid)
-                use = m.get("usage") or {}
-                self.tokens += sum((use.get(k, 0) or 0) for k in TOKEN_KEYS)
+                use = m.get("usage")
+                if isinstance(use, dict) and use:
+                    model = m.get("model") if isinstance(m.get("model"), str) else ""
+                    entry = self.usage.setdefault(model, {dst: 0 for dst, _ in _USAGE_FIELDS})
+                    for dst, src in _USAGE_FIELDS:
+                        n = use.get(src, 0) or 0
+                        entry[dst] += n
+                        self.tokens += n
             found.collect_candidates(t, rec_cwd, self.home, self.last_ts, self.candidates)
             for b in c if isinstance(c, list) else []:
                 if not isinstance(b, dict) or b.get("type") != "tool_use":
@@ -189,8 +215,11 @@ class ClaudeLog:
             return None
 
         files = dict(self.files)
+        start_dt = _EPOCH + timedelta(microseconds=self.min_t)
+        end_dt = _EPOCH + timedelta(microseconds=self.max_t)
+        start_ts, end_ts = start_dt.timestamp(), end_dt.timestamp()
         for norm, at in self.candidates.items():
-            if found.is_session_file(norm, self.min_t, self.max_t) and at >= files.get(norm, ""):
+            if found.is_session_file(norm, start_ts, end_ts) and at >= files.get(norm, ""):
                 files[norm] = at
         projects = (self.home or Path.home()) / ".claude" / "projects"
         for fp in list(files):
@@ -200,8 +229,7 @@ class ClaudeLog:
                     del files[fp]
             except ValueError:
                 pass
-        # float epoch noise is rounded away (per gap and here), so it cannot flip a half minute
-        work = round(self.work_sec + _work(self.window), 6)
+        total_us = self.work_us + _work(self.window)
         name = self.custom_title or self.ai_title or self.first_prompts[0][:70]
         head = (name + " " + " ".join(self.first_prompts[:3])).strip()
         brief_chars = len(name) + sum(len(p[:300]) for p in self.first_prompts) + sum(len(p) for p in list(files)[:10])
@@ -212,9 +240,9 @@ class ClaudeLog:
             "sub": False,
             "parent": "",
             "title": name,
-            "start": datetime.fromtimestamp(self.min_t, timezone.utc).isoformat(),
-            "end": datetime.fromtimestamp(self.max_t, timezone.utc).isoformat(),
-            "minutes": round(work / 60),
+            "start": start_dt.isoformat(),
+            "end": end_dt.isoformat(),
+            "minutes": round(total_us / 60_000_000),
             "tokens": self.tokens,
             "turns": self.prompt_count,
             "model": self.model.replace("claude-", ""),
@@ -225,4 +253,5 @@ class ClaudeLog:
             "urls": [{"url": u, "at": a} for u, a in list(self.urls.items())[-25:]],
             "cwd": self.cwd,
             "head": head,
+            "usage": {k: dict(v) for k, v in self.usage.items()},
         }

@@ -4,6 +4,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from unittest import mock
+
 from claude_log import TIME_WINDOW, ClaudeLog
 from tests.fake_home import make_home
 
@@ -55,10 +57,39 @@ class Fixture(unittest.TestCase):
 
     def test_matches_full_parse_of_fixture(self):
         s = self.parse(self.lines + ["", "not json", "[1]"]).result()
-        self.assertEqual((s["id"], s["tool"], s["sub"], s["title"], s["turns"], s["tokens"]), ("aaa", "Claude", False, "Tên tự đặt", 2, 150))
-        self.assertEqual([Path(f["path"]).name for f in s["files"]], ["plan.md"])
-        self.assertEqual(s["urls"][0]["url"], "https://github.com/obra/superpowers")
-        self.assertEqual((s["start"], s["end"], s["minutes"]), ("2026-12-11T04:00:00+00:00", "2026-12-11T04:02:00+00:00", 2))
+        plan = str(self.home / "Work/CCodex/plan.md")
+        brief_chars = len("Tên tự đặt") + len("Lập kế hoạch cho dự án") + len("Cập nhật thêm chi tiết") + len(plan)
+        self.assertEqual(
+            s,
+            {
+                "id": "aaa",
+                "tool": "Claude",
+                "sub": False,
+                "parent": "",
+                "title": "Tên tự đặt",
+                "start": "2026-12-11T04:00:00+00:00",
+                "end": "2026-12-11T04:02:00+00:00",
+                "minutes": 2,
+                "tokens": 150,
+                "turns": 2,
+                "model": "sonnet-4-6",
+                "last": "Cập nhật thêm chi tiết",
+                "brief_tokens": brief_chars // 3,
+                "full_tokens": (22 + 94 + 22) // 3,
+                "files": [{"path": plan, "at": "2026-12-11T04:01:00+00:00"}],
+                "urls": [{"url": "https://github.com/obra/superpowers", "at": "2026-12-11T04:01:00+00:00"}],
+                "cwd": str(self.home / "Work/CCodex"),
+                "head": "Tên tự đặt Lập kế hoạch cho dự án Cập nhật thêm chi tiết",
+                "usage": {
+                    "claude-sonnet-4-6": {
+                        "input": 100,
+                        "output": 50,
+                        "cache_read": 0,
+                        "cache_write": 0,
+                    }
+                },
+            },
+        )
 
     def test_resume_equals_single_pass(self):
         single = self.parse(self.lines).result()
@@ -78,6 +109,93 @@ class Fixture(unittest.TestCase):
         second = log.result()
         self.assertEqual((second["turns"], second["last"], second["minutes"]), (3, "Thêm một lượt", 3))
         self.assertEqual(first["turns"], 2)
+
+    def test_state_isolation_no_shared_references(self):
+        log = self.parse(self.lines + [
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-11T04:02:30Z",
+                "message": {"id": "m2", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 5}, "content": [{"type": "text", "text": "see notes.md"}]},
+            })
+        ])
+        expected = log.result()
+        state = log.to_state()
+        restored = ClaudeLog.from_state(state, self.home, "aaa")
+
+        # mutating state after from_state must not affect restored
+        state["first_prompts"].append("leak")
+        state["seen"].append("leak-id")
+        state["files"]["/leak.md"] = "2026-12-11T04:00:00+00:00"
+        state["urls"]["https://leak.test/path"] = "2026-12-11T04:00:00+00:00"
+        state["candidates"]["/leak-cand.md"] = "2026-12-11T04:00:00+00:00"
+        state["window"].append(9999999999999999)
+        state["usage"]["claude-sonnet-4-6"]["input"] = 999999
+        state["usage"]["leak-model"] = {"input": 1, "output": 0, "cache_read": 0, "cache_write": 0}
+        self.assertEqual(restored.result(), expected)
+
+        # mutating log after to_state must not affect saved state
+        saved = restored.to_state()
+        snap = json.loads(json.dumps(saved))
+        restored.feed(json.dumps({"type": "user", "timestamp": "2026-12-11T04:03:00Z", "message": {"content": "more"}}))
+        restored.feed(json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-12-11T04:04:00Z",
+            "message": {
+                "id": "m3",
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 10},
+                "content": [
+                    {"type": "text", "text": "check https://another.test/doc and report.md"},
+                    {"type": "tool_use", "name": "Write", "input": {"file_path": "/tmp/extra.md"}},
+                ],
+            },
+        }))
+        self.assertEqual(saved, snap)
+
+    def test_files_and_urls_preserve_insertion_order(self):
+        lines = list(TALK)
+        for idx, name in enumerate(["a.md", "b.md", "c.md", "a.md"]):
+            lines.append(json.dumps({
+                "type": "assistant",
+                "timestamp": f"2026-12-11T04:0{idx}:00Z",
+                "message": {
+                    "id": f"f{idx}",
+                    "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": f"/tmp/{name}"}}],
+                },
+            }))
+        for idx in range(27):
+            lines.append(json.dumps({
+                "type": "assistant",
+                "timestamp": f"2026-12-11T04:{10 + idx:02d}:00Z",
+                "message": {"id": f"u{idx}", "content": [{"type": "text", "text": f"https://site-{idx:02d}.test/page"}]},
+            }))
+        lines.append(json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-12-11T04:50:00Z",
+            "message": {"id": "u_repeat", "content": [{"type": "text", "text": "https://site-05.test/page"}]},
+        }))
+
+        single = fed(lines).result()
+        half = fed(lines[:15])
+        resumed = fed(lines[15:], reload(half)).result()
+
+        self.assertEqual(
+            single["files"],
+            [
+                {"path": "/tmp/a.md", "at": "2026-12-11T04:03:00+00:00"},
+                {"path": "/tmp/b.md", "at": "2026-12-11T04:01:00+00:00"},
+                {"path": "/tmp/c.md", "at": "2026-12-11T04:02:00+00:00"},
+            ],
+        )
+        expected_urls = [
+            {
+                "url": f"https://site-{idx:02d}.test/page",
+                "at": "2026-12-11T04:50:00+00:00" if idx == 5 else f"2026-12-11T04:{10 + idx:02d}:00+00:00",
+            }
+            for idx in range(2, 27)
+        ]
+        self.assertEqual(single["urls"], expected_urls)
+        self.assertEqual((resumed["files"], resumed["urls"]), (single["files"], single["urls"]))
 
 
 class Time(unittest.TestCase):
@@ -103,6 +221,112 @@ class Time(unittest.TestCase):
         # exactly 90 s of work in four runs, whose raw float gaps sum to 89.9999993
         secs = [0.318, 60.347, 1000.173, 1007.05, 2000.532, 2005.995, 3000.63, 3018.261]
         self.assertEqual(fed(TALK + [tick(x) for x in secs]).result()["minutes"], 2)
+
+    def test_max_year_timestamp_does_not_raise_and_keeps_microseconds(self):
+        lines = TALK + [
+            json.dumps({"type": "progress", "timestamp": "2026-12-11T04:00:00Z"}),
+            json.dumps({"type": "progress", "timestamp": "9999-12-31T23:59:59.999999Z"}),
+        ]
+        res = fed(lines).result()
+        self.assertEqual(res["end"], "9999-12-31T23:59:59.999999+00:00")
+
+    def test_2300_timestamp_keeps_microsecond(self):
+        lines = TALK + [
+            json.dumps({"type": "progress", "timestamp": "2300-01-01T00:00:00.000001Z"}),
+            json.dumps({"type": "progress", "timestamp": "2300-01-01T00:01:00.000001Z"}),
+        ]
+        res = fed(lines).result()
+        self.assertEqual(res["start"], "2300-01-01T00:00:00.000001+00:00")
+        self.assertEqual(res["end"], "2300-01-01T00:01:00.000001+00:00")
+        self.assertEqual(res["minutes"], 1)
+
+    def test_timestamps_stored_as_int_us_and_is_session_file_gets_float_seconds(self):
+        lines = [
+            json.dumps({"type": "user", "timestamp": "2026-12-11T04:00:00Z", "cwd": "/tmp", "message": {"content": "hi"}}),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-11T04:02:00Z",
+                "message": {"id": "m1", "usage": {"input_tokens": 1}, "content": [{"type": "text", "text": "wrote notes.md"}]},
+            }),
+        ]
+        log = fed(lines)
+        self.assertIs(type(log.min_t), int)
+        self.assertIs(type(log.max_t), int)
+        self.assertTrue(all(type(x) is int for x in log.window))
+        with mock.patch("found.is_session_file", return_value=False) as m:
+            log.result()
+        self.assertEqual(m.call_count, 1)
+        _, start_ts, end_ts = m.call_args[0]
+        self.assertIs(type(start_ts), float)
+        self.assertIs(type(end_ts), float)
+        self.assertEqual(start_ts, datetime(2026, 12, 11, 4, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(end_ts, datetime(2026, 12, 11, 4, 2, tzinfo=timezone.utc).timestamp())
+
+
+class Usage(unittest.TestCase):
+    def test_two_models_dedup_resume_and_total_match(self):
+        lines = [
+            json.dumps({"type": "user", "timestamp": "2026-12-11T04:00:00Z", "message": {"content": "hi"}}),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-11T04:01:00Z",
+                "message": {
+                    "id": "m1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 20,
+                        "cache_read_input_tokens": 300,
+                        "cache_creation_input_tokens": 40,
+                    },
+                    "content": [],
+                },
+            }),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-11T04:01:30Z",
+                "message": {
+                    "id": "m1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 20,
+                        "cache_read_input_tokens": 300,
+                        "cache_creation_input_tokens": 40,
+                    },
+                    "content": [],
+                },
+            }),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-11T04:02:00Z",
+                "message": {
+                    "id": "m2",
+                    "model": "claude-haiku-4-5",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                    "content": [],
+                },
+            }),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-11T04:02:30Z",
+                "message": {
+                    "id": "m3",
+                    "usage": {"input_tokens": 3, "cache_read_input_tokens": 7},
+                    "content": [],
+                },
+            }),
+        ]
+        single = fed(lines).result()
+        resumed = fed(lines[2:], reload(fed(lines[:2]))).result()
+        expected = {
+            "claude-sonnet-4-6": {"input": 100, "output": 20, "cache_read": 300, "cache_write": 40},
+            "claude-haiku-4-5": {"input": 10, "output": 5, "cache_read": 0, "cache_write": 0},
+            "": {"input": 3, "output": 0, "cache_read": 7, "cache_write": 0},
+        }
+        self.assertEqual(single["usage"], expected)
+        self.assertEqual(resumed, single)
+        self.assertEqual(sum(sum(u.values()) for u in single["usage"].values()), single["tokens"])
 
 
 if __name__ == "__main__":

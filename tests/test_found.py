@@ -134,7 +134,7 @@ class FoundTests(unittest.TestCase):
         self.assertEqual(found.command_cwd("ls a.md", "/z"), "/z")
 
     def test_cache_version_bumped(self):
-        self.assertEqual(scan.CACHE_VERSION, 6)
+        self.assertEqual(scan.CACHE_VERSION, 7)
 
 
 if __name__ == "__main__":
