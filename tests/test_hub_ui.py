@@ -491,6 +491,117 @@ class HubUI(unittest.TestCase):
         self.assertEqual(self.js_dialogs, [])
         self.assertEqual(self.page_errors, [])
 
+    def test_navigation(self):
+        # Add 55 extra files (exceeding 31 and 50 page boundary) with mixed extensions and a long filename
+        extra = [self.home / f"Work/CCodex/doc-{i:03d}.md" for i in range(52)]
+        extra.append(self.home / "Work/CCodex/a-report.html")
+        extra.append(self.home / "Work/CCodex/z-report.html")
+        extra.append(self.home / ("Work/CCodex/" + "longname_" * 10 + ".md"))
+        for fp in extra:
+            fp.write_text("# Doc\n", encoding="utf-8")
+        with (self.home / ".claude/projects/p/aaa.jsonl").open("a", encoding="utf-8") as f:
+            for idx, fp in enumerate(extra):
+                f.write(json.dumps({
+                    "type": "assistant",
+                    "timestamp": f"2026-12-11T04:03:{idx % 60:02d}Z",
+                    "message": {"id": f"ex{idx}", "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": str(fp)}}]},
+                }) + "\n")
+        store.update(self.home, lambda st: st["renames"].update(aaa="A" * 120 + "_phiên_dài"))
+        self.srv.sync.invalidate()
+
+        page, row = self.page, self.row
+        page.reload()
+        page.locator("nav button.proj", has_text="C-CodeX").click()
+        row = page.locator('tr.s[data-id="aaa"]')
+        expect(row).to_be_visible()
+
+        # Table header uses Thời lượng instead of Thời gian, and Enter keeps focus on row by ID
+        expect(page.locator("main th", has_text="Thời lượng")).to_be_visible()
+        self.assertEqual(page.locator("main th", has_text="Thời gian").count(), 0)
+        row.press("Enter")
+        expect(row).to_be_focused()
+        expect(page.locator("tr.d")).to_be_visible()
+
+        # Tablist keyboard navigation: ArrowRight, Home, End, ArrowLeft, aria-controls
+        over_tab = page.get_by_role("tab", name="Tổng quan")
+        docs_tab = page.get_by_role("tab", name=re.compile(r"^Tài liệu"))
+        links_tab = page.get_by_role("tab", name=re.compile(r"^Link"))
+        over_tab.focus()
+        over_tab.press("ArrowRight")
+        expect(docs_tab).to_be_focused()
+        expect(docs_tab).to_have_attribute("aria-selected", "true")
+        ctrl_id = docs_tab.get_attribute("aria-controls")
+        self.assertTrue(ctrl_id)
+        expect(page.locator(f"#{ctrl_id}[role='tabpanel']")).to_be_visible()
+        # Resume card is collapsed outside Tổng quan
+        expect(page.locator(".resume.compact")).to_be_visible()
+        expect(page.locator(".resume .said")).to_have_count(0)
+
+        docs_tab.press("End")
+        expect(links_tab).to_be_focused()
+        links_tab.press("Home")
+        expect(over_tab).to_be_focused()
+        over_tab.press("ArrowRight")
+        expect(docs_tab).to_be_focused()
+
+        # Pin doc-051.md and search for it: pinned card stays separate AND search matches show doc-051.md
+        page.locator('.item:has(.doc-name:text-is("doc-051.md")) button.pin[aria-pressed]').first.click()
+        expect(page.locator('.pins .item .doc-name:text-is("doc-051.md")')).to_be_visible()
+        page.keyboard.press("Control+k")
+        search = page.get_by_role("searchbox")
+        expect(search).to_be_focused()
+        search.fill("doc-051.md")
+        expect(page.locator(".pins .doc-name", has_text="doc-051.md")).to_be_visible()
+        res_card = page.locator("#results section").last
+        expect(res_card.locator(".doc-name", has_text="doc-051.md")).to_be_visible()
+        expect(res_card).to_contain_text("1 khớp")
+
+        # No results state
+        search.fill("khong-co-ket-qua-nao-123")
+        expect(page.locator("#results .empty")).to_be_visible()
+
+        # Escape clears search only when no dialog is open
+        page.get_by_text("Gom nhóm lại bằng agent", exact=True).click()
+        expect(page.get_by_role("dialog")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.get_by_role("dialog")).to_have_count(0)
+        expect(search).to_have_value("khong-co-ket-qua-nao-123")
+        page.keyboard.press("Escape")
+        expect(search).to_have_value("")
+
+        # Pagination (>31 and >50 files), extension filter, sort by name, session title visible
+        expect(res_card.locator(".item")).to_have_count(50)
+        page.get_by_role("button", name="Tải thêm", exact=True).click()
+        expect(page.get_by_role("button", name="Tải thêm", exact=True)).to_have_count(0)
+        expect(res_card.locator(".item").first).to_contain_text("_phiên_dài")
+        self.assertGreater(res_card.locator(".item").count(), 50)
+
+        page.get_by_label("Sắp xếp tài liệu").select_option("name")
+        expect(res_card.locator(".doc-name").first).to_have_text("a-report.html")
+        page.get_by_label("Lọc đuôi file").select_option(".html")
+        expect(res_card.locator(".doc-name")).to_have_count(2)
+        page.get_by_label("Lọc đuôi file").select_option("")
+
+        # Switching project clears search
+        search.fill("doc-001")
+        page.locator("nav button.proj", has_text="Web / Dojo").click()
+        expect(search).to_have_value("")
+
+        # Switch back to C-CodeX Tổng quan and check 390, 820, 1100, 1101px have no overflow and sessions come before pins on <=1100
+        page.locator("nav button.proj", has_text="C-CodeX").click()
+        page.get_by_role("tab", name="Tổng quan").click()
+        for w in (390, 820, 1100, 1101):
+            page.set_viewport_size({"width": w, "height": 844})
+            over = page.evaluate("document.documentElement.scrollWidth - innerWidth")
+            self.assertLessEqual(over, 0, f"horizontal overflow at {w}px: {over}")
+            if w <= 1100:
+                sess_y = page.locator("main .grid > section.card").bounding_box()["y"]
+                pins_y = page.locator("main .pins").bounding_box()["y"]
+                self.assertLess(sess_y, pins_y, f"pins rendered above sessions at {w}px")
+
+        self.assertEqual(self.js_dialogs, [])
+        self.assertEqual(self.page_errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

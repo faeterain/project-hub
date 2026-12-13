@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 
 _SUMMARY_DEFAULTS = {
     "id": "",
@@ -139,6 +140,8 @@ def list_files(
     tool: str = "",
     q: str = "",
     old: str = "",
+    ext: str = "",
+    sort: str = "",
     limit: int = 50,
     cursor: str = "",
 ) -> dict:
@@ -164,14 +167,22 @@ def list_files(
     )
     pinned = {pin["path"] for pin in data.get("pins", [])
               if _valid_pin(pin) and pin["project"] == project}
-    items = [item for item in items if item.get("old") or item["path"] not in pinned]
+    if not q:
+        items = [item for item in items if item.get("old") or item["path"] not in pinned]
+    exts = sorted({Path(item["path"]).suffix.lower() for item in items if item.get("path") and Path(item["path"]).suffix})
+    if ext:
+        ext_norm = ext.lower() if ext.startswith(".") else "." + ext.lower()
+        items = [item for item in items if Path(item.get("path", "")).suffix.lower() == ext_norm]
     old_total = sum(1 for item in items if item.get("old"))
     if old == "0":
         items = [item for item in items if not item.get("old")]
     elif old == "1":
         items = [item for item in items if item.get("old")]
+    if sort == "name":
+        items.sort(key=lambda x: (Path(x.get("path", "")).name.lower(), x.get("path", "").lower()))
     res = _paginate(items, limit, cursor)
     res["old_total"] = old_total
+    res["exts"] = exts
     return res
 
 

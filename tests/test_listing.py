@@ -537,6 +537,34 @@ class ListingTests(unittest.TestCase):
         q_cur = listing.list_files(data, "C-CodeX", q="newer_note", old="0")
         self.assertEqual((len(q_cur["items"]), q_cur["total"], q_cur["old_total"]), (1, 1, 0))
 
+    def test_filter_ext_sort_name_and_pinned_search(self):
+        data = _sample_data()
+        data["sessions"][0]["files"].append({
+            "path": "/Users/demo/Work/CCodex/app.py",
+            "short": "~/Work/CCodex/app.py",
+            "at": "2026-12-10T04:05:00+00:00",
+            "project": "C-CodeX",
+            "old": "",
+            "draft": False,
+        })
+        data["pins"] = [{"project": "C-CodeX", "path": "/Users/demo/Work/CCodex/shared.md"}]
+
+        # Filter by ext before pagination and expose available extensions
+        py_only = listing.list_files(data, "C-CodeX", ext=".py", limit=1)
+        self.assertEqual(py_only["total"], 1)
+        self.assertEqual([f["path"] for f in py_only["items"]], ["/Users/demo/Work/CCodex/app.py"])
+        self.assertEqual(py_only["exts"], [".md", ".py"])
+
+        # Sort by name before pagination
+        p1 = listing.list_files(data, "C-CodeX", sort="name", limit=2, cursor="0")
+        p2 = listing.list_files(data, "C-CodeX", sort="name", limit=2, cursor=p1["next_cursor"])
+        names = [f["path"].rsplit("/", 1)[-1] for f in p1["items"] + p2["items"]]
+        self.assertEqual(names, ["app.py", "early.md", "newer_note.md", "old_note.md"])
+
+        # Searching includes pinned matches while unfiltered list still excludes non-old pins
+        q_pin = listing.list_files(data, "C-CodeX", q="shared", old="0")
+        self.assertEqual([f["path"] for f in q_pin["items"]], ["/Users/demo/Work/CCodex/shared.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

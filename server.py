@@ -298,6 +298,8 @@ class _Handler(BaseHTTPRequestHandler):
                     tool=_qs_first(qs, "tool"),
                     q=_qs_first(qs, "q"),
                     old=_qs_first(qs, "old"),
+                    ext=_qs_first(qs, "ext"),
+                    sort=_qs_first(qs, "sort"),
                     limit=_qs_first(qs, "limit", "50"),
                     cursor=_qs_first(qs, "cursor"),
                 )
