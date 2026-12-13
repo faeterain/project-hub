@@ -110,6 +110,22 @@ class Fixture(unittest.TestCase):
         self.assertEqual((second["turns"], second["last"], second["minutes"]), (3, "Thêm một lượt", 3))
         self.assertEqual(first["turns"], 2)
 
+    def test_result_keeps_eligible_candidates_out_of_state(self):
+        log = self.parse(self.lines)
+        candidate = str(self.home / "eligible.md")
+        log.candidates[candidate] = log.last_ts
+        before = log.to_state()
+        with mock.patch("found.is_session_file", return_value=True):
+            self.assertIn(candidate, [f["path"] for f in log.result()["files"]])
+        self.assertEqual(log.to_state(), before)
+        with mock.patch("found.is_session_file", return_value=False):
+            self.assertNotIn(candidate, [f["path"] for f in log.result()["files"]])
+
+    def test_seen_state_order_is_deterministic(self):
+        log = self.parse(self.lines)
+        log.seen = {"z", "a", 3, 1}
+        self.assertEqual(log.to_state()["seen"], sorted(log.seen, key=repr))
+
     def test_state_isolation_no_shared_references(self):
         log = self.parse(self.lines + [
             json.dumps({
@@ -199,6 +215,9 @@ class Fixture(unittest.TestCase):
 
 
 class Time(unittest.TestCase):
+    def test_exactly_300_second_gap_is_not_work(self):
+        self.assertEqual(fed(TALK + [tick(0), tick(300)]).result()["minutes"], 0)
+
     def test_out_of_order_minutes_match_sorted_gaps(self):
         secs = [240, 0, 600, 60, 1500, 420, 120, 1560, 30]
         s = fed(TALK + [tick(x) for x in secs]).result()

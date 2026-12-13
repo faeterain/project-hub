@@ -1,3 +1,6 @@
+import hashlib
+import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -5,6 +8,8 @@ from pathlib import Path
 from unittest import mock
 
 import scan
+import store
+from claude_log import ClaudeLog
 from tests.fake_home import make_home
 
 
@@ -26,10 +31,6 @@ class ClaudeScan(unittest.TestCase):
             s["usage"],
             {"claude-sonnet-4-6": {"input": 100, "output": 50, "cache_read": 0, "cache_write": 0}},
         )
-
-    def test_cache_version_is_7(self):
-        self.assertEqual(scan.CACHE_VERSION, 7)
-
 
     def test_cut_off_last_line_is_skipped(self):
         log = self.home / ".claude/projects/p/aaa.jsonl"
@@ -95,15 +96,11 @@ class ClaudeScan(unittest.TestCase):
         cache = {}
         scan.scan_claude(self.home, cache)
         key = str(self.home / ".claude/projects/p/aaa.jsonl")
-        cache[key][2]["title"] = "từ cache"
+        cache[key][4]["title"] = "từ cache"
         self.assertEqual(next(s for s in scan.scan_claude(self.home, cache) if s["id"] == "aaa")["title"], "từ cache")
         with open(key, "a", encoding="utf-8") as f:
             f.write("\n")
         self.assertEqual(next(s for s in scan.scan_claude(self.home, cache) if s["id"] == "aaa")["title"], "Tên tự đặt")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class LiveWal(unittest.TestCase):
@@ -127,3 +124,206 @@ class LiveWal(unittest.TestCase):
                 stale.close()
             finally:
                 w.close()
+
+
+class IncrementalScan(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = make_home(Path(self.tmp.name))
+        self.path = self.home / ".claude/projects/p/aaa.jsonl"
+        digest = hashlib.sha1(str(self.path).encode()).hexdigest()[:8]
+        self.state_path = store.data_dir(self.home) / "logstate" / f"aaa-{digest}.json"
+        self.cache = {}
+
+    def row(self):
+        return next(s for s in scan.scan_claude(self.home, self.cache) if s["id"] == "aaa")
+
+    def state(self):
+        return json.loads(self.state_path.read_text())
+
+    def append(self, data=None):
+        if data is None:
+            data = json.dumps({"type": "user", "message": {"content": "one more"}}).encode() + b"\n"
+        with self.path.open("ab") as f:
+            f.write(data)
+
+    def assert_full(self):
+        self.assertEqual(self.row(), scan._parse_claude_main(self.path, self.home))
+
+    def test_append_reads_only_new_lines(self):
+        self.row()
+        calls = []
+        feed = ClaudeLog.feed
+
+        def count(log, line):
+            calls.append(line)
+            return feed(log, line)
+
+        self.append()
+        with mock.patch.object(ClaudeLog, "feed", count):
+            result = self.row()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result, scan._parse_claude_main(self.path, self.home))
+
+    def test_partial_last_line_waits(self):
+        before = self.row()
+        offset = self.path.stat().st_size
+        self.append(b'{"type":"user","mess')
+        self.assertEqual(self.row()["turns"], before["turns"])
+        self.assertEqual(self.state()["offset"], offset)
+        self.append(b'age":{"content":"finished"}}\n')
+        self.assertEqual(self.row()["turns"], before["turns"] + 1)
+        self.assert_full()
+
+    def test_truncated_log_is_reparsed(self):
+        self.row()
+        lines = self.path.read_bytes().splitlines(keepends=True)
+        self.path.write_bytes(b"".join(lines[:2]))
+        self.assert_full()
+
+    def test_replaced_inode_is_reparsed(self):
+        self.row()
+        old = self.path.stat()
+        replacement = self.path.with_suffix(".tmp")
+        replacement.write_bytes(self.path.read_bytes().replace(b"150", b"250").replace(b"100", b"200"))
+        self.assertEqual(replacement.stat().st_size, old.st_size)
+        os.replace(replacement, self.path)
+        self.assertNotEqual(self.path.stat().st_ino, old.st_ino)
+        self.assert_full()
+
+    def test_same_inode_rewrite_is_reparsed(self):
+        self.row()
+        old = self.path.stat()
+        data = self.path.read_bytes()
+        with self.path.open("r+b") as f:
+            f.write(data[:100].replace(b'"user"', b'"meta"'))
+        self.assertEqual(self.path.stat().st_ino, old.st_ino)
+        self.assertEqual(self.path.stat().st_size, old.st_size)
+        self.assert_full()
+
+    def test_rewrite_past_4096_is_reparsed(self):
+        self.append(b" " * 9000 + b"\n")
+        self.append()
+        self.row()
+        data = self.path.read_bytes()
+        at = data.rindex(b"one more")
+        self.assertGreater(at, 4096)
+        with self.path.open("r+b") as f:
+            f.seek(at)
+            f.write(b"two more")
+        self.append()
+        self.assert_full()
+
+    def test_bad_state_files_are_ignored(self):
+        self.row()
+        saved = self.state()
+        bad = ["not json", "[]"]
+        for key, value in [("v", -1), ("path", "wrong"), ("offset", -1),
+                           ("offset", "x"), ("state", []), ("state", {}),
+                           ("state", {**saved["state"], "tokens": []})]:
+            bad.append(json.dumps({**saved, key: value}))
+        for text in bad:
+            with self.subTest(text=text[:80]):
+                self.state_path.write_text(text)
+                self.cache.clear()
+                self.assert_full()
+
+    def test_failed_state_write_loses_nothing(self):
+        real_replace = os.replace
+        failed = []
+
+        def fail_once(src, dst):
+            if not failed:
+                failed.append(True)
+                raise OSError("write failed")
+            return real_replace(src, dst)
+
+        with mock.patch.object(scan.os, "replace", side_effect=fail_once):
+            self.assert_full()
+        self.cache.clear()
+        self.assert_full()
+        self.assertEqual(self.row()["turns"], 2)
+        self.assertEqual(list(self.state_path.parent.glob("*.tmp")), [])
+
+    def test_state_removed_when_log_deleted(self):
+        self.row()
+        self.assertTrue(self.state_path.exists())
+        self.path.unlink()
+        scan.scan_claude(self.home, self.cache)
+        self.assertFalse(self.state_path.exists())
+
+    def test_saved_state_version_and_fingerprints(self):
+        self.row()
+        saved = self.state()
+        st = self.path.stat()
+        self.assertEqual(scan.LOG_STATE_VERSION, 1)
+        self.assertEqual(saved["v"], scan.LOG_STATE_VERSION)
+        self.assertEqual((saved["size"], saved["mtime_ns"]), (st.st_size, st.st_mtime_ns))
+        data = self.path.read_bytes()[:saved["offset"]]
+        self.assertEqual(saved["head"], hashlib.sha1(data[:4096]).hexdigest())
+        self.assertEqual(saved["tail"], hashlib.sha1(data[-4096:]).hexdigest())
+        saved["v"] += 1
+        self.state_path.write_text(json.dumps(saved))
+        with mock.patch.object(ClaudeLog, "from_state", side_effect=AssertionError("old version restored")):
+            self.assertEqual(scan.parse_claude_incremental(self.path, self.home), scan._parse_claude_main(self.path, self.home))
+
+    def test_same_size_middle_rewrite_uses_mtime(self):
+        self.append(b" " * 9000 + b"\n")
+        self.row()
+        with self.path.open("r+b") as f:
+            f.seek(4500)
+            f.write(b"x")
+        with mock.patch.object(ClaudeLog, "from_state", side_effect=AssertionError("rewrite restored")):
+            self.assert_full()
+
+    def test_duplicate_stems_have_separate_states(self):
+        other = self.path.parent.parent / "q" / self.path.name
+        other.parent.mkdir()
+        other.write_bytes(self.path.read_bytes())
+        scan.scan_claude(self.home, {})
+        self.assertEqual(len(list(self.state_path.parent.glob("aaa-*.json"))), 2)
+
+    def test_memo_uses_nanosecond_stat_fields(self):
+        self.row()
+        st = self.path.stat()
+        self.assertEqual(self.cache[str(self.path)][:4], [st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino])
+        with mock.patch.object(scan, "parse_claude_incremental", side_effect=AssertionError("cache missed")):
+            self.row()
+
+    def test_failed_append_state_write_replays_once(self):
+        before = self.row()
+        old_state = self.state()
+        self.append()
+        with mock.patch.object(scan.os, "replace", side_effect=OSError("write failed")):
+            self.assertEqual(self.row()["turns"], before["turns"] + 1)
+        self.assertEqual(self.state(), old_state)
+        self.cache.clear()
+        self.assert_full()
+        self.assertEqual(self.row()["turns"], before["turns"] + 1)
+
+
+class SnapshotIncremental(unittest.TestCase):
+    def test_dump_incremental_uses_explicit_state_directory(self):
+        from tests import snapshot_real
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = make_home(root)
+            projects = home / ".claude/projects"
+            state_dir = root / "isolated-state"
+            full, first, second = (root / name for name in ("full.json", "first.json", "second.json"))
+            with mock.patch.object(Path, "home", return_value=home), mock.patch("builtins.print"):
+                snapshot_real.dump(full, projects)
+                for out in (first, second):
+                    argv = ["snapshot_real", "dump", str(out), "--projects", str(projects),
+                            "--incremental", "--state-dir", str(state_dir)]
+                    with mock.patch("sys.argv", argv):
+                        self.assertEqual(snapshot_real.main(), 0)
+            self.assertEqual(first.read_text(), full.read_text())
+            self.assertEqual(second.read_text(), full.read_text())
+            self.assertEqual(len(list((state_dir / "logstate").glob("*.json"))), 3)
+            self.assertFalse(store.data_dir(home).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

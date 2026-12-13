@@ -83,7 +83,7 @@ class ClaudeLog:
 
     def to_state(self) -> dict:
         state = _copy_state((k, v) for k, v in vars(self).items() if k not in ("home", "session_id"))
-        state["seen"] = list(self.seen)
+        state["seen"] = sorted(self.seen, key=repr)
         return state
 
     @classmethod
@@ -114,7 +114,7 @@ class ClaudeLog:
         self.last_prompt = text
 
     def feed(self, line: str) -> None:
-        """Take one complete log line without its newline; blank and invalid lines are ignored."""
+        """Take one complete log line without its newline. Blank and invalid lines are ignored."""
         line = line.strip()
         if not line:
             return
@@ -210,7 +210,7 @@ class ClaudeLog:
                         found.collect_candidates(cmd, found.command_cwd(cmd, rec_cwd, self.home), self.home, self.last_ts, self.candidates)
 
     def result(self) -> dict | None:
-        """Session row for everything fed so far; leaves the accumulators untouched."""
+        """Session row for everything fed so far. Leaves the accumulators untouched."""
         if not self.prompt_count or self.min_t is None or not self.tokens:
             return None
 

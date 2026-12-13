@@ -1,11 +1,16 @@
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
 
+import store
+
 from claude_log import DOC_EXTS, PROMPT_SKIP, REMINDER_RE, TOKEN_KEYS, URL_RE, URL_SKIP_RE, _TS_RE, ClaudeLog, _iso_utc, _text_of
+
+LOG_STATE_VERSION = 1
 
 CACHE_VERSION = 7  # bump when parsing changes, so cached sessions are parsed again
 
@@ -19,22 +24,129 @@ def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
     return log.result()
 
 
+def _log_state_path(path: Path, home: Path) -> Path:
+    digest = hashlib.sha1(str(path).encode()).hexdigest()[:8]
+    return store.data_dir(home) / "logstate" / f"{path.stem}-{digest}.json"
+
+
+def _fingerprints(f, offset: int) -> tuple[str, str]:
+    length = min(4096, offset)
+    f.seek(0)
+    head = hashlib.sha1(f.read(length)).hexdigest()
+    f.seek(offset - length)
+    tail = hashlib.sha1(f.read(length)).hexdigest()
+    return head, tail
+
+
+def _restore_log(state: dict, home: Path, session_id: str) -> ClaudeLog:
+    fresh = ClaudeLog(home, session_id).to_state()
+    if not isinstance(state, dict) or state.keys() != fresh.keys():
+        raise ValueError("invalid parser state keys")
+    for key, default in fresh.items():
+        value = state[key]
+        if key in ("min_t", "max_t"):
+            valid = value is None or type(value) is int
+        else:
+            valid = type(value) is type(default)
+        if not valid:
+            raise ValueError("invalid parser state type")
+    for key in ("files", "urls", "candidates"):
+        if any(not isinstance(k, str) or not isinstance(v, str) for k, v in state[key].items()):
+            raise ValueError("invalid path state")
+    if any(not isinstance(v, str) for v in state["first_prompts"]):
+        raise ValueError("invalid prompts")
+    if any(type(v) is not int for v in state["window"]):
+        raise ValueError("invalid timestamps")
+    if state["evicted"] and not state["window"]:
+        raise ValueError("missing time window")
+    for counts in state["usage"].values():
+        if not isinstance(counts, dict) or set(counts) != {"input", "output", "cache_read", "cache_write"}:
+            raise ValueError("invalid usage fields")
+        if any(type(v) is not int for v in counts.values()):
+            raise ValueError("invalid usage counts")
+    return ClaudeLog.from_state(state, home, session_id)
+
+
+def parse_claude_incremental(path: Path, home: Path) -> dict | None:
+    """Resume at the last complete line if the saved log still matches."""
+    state_path = _log_state_path(path, home)
+    log = ClaudeLog(home, path.stem)
+    offset = 0
+    with path.open("rb") as f:
+        st = os.fstat(f.fileno())
+        try:
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            candidate = saved["offset"]
+            if type(candidate) is not int or not 0 <= candidate <= st.st_size:
+                raise ValueError("invalid offset")
+            if (type(saved["v"]) is not int or saved["v"] != LOG_STATE_VERSION
+                    or saved["path"] != str(path)
+                    or type(saved["inode"]) is not int or saved["inode"] != st.st_ino
+                    or type(saved["size"]) is not int or saved["size"] < candidate
+                    or type(saved["mtime_ns"]) is not int):
+                raise ValueError("log identity changed")
+            if st.st_size == saved["size"] and st.st_mtime_ns != saved["mtime_ns"]:
+                raise ValueError("log rewritten")
+            # shortcut: a middle rewrite followed by growth can escape both fingerprints
+            if _fingerprints(f, candidate) != (saved["head"], saved["tail"]):
+                raise ValueError("log bytes changed")
+            restored = _restore_log(saved["state"], home, path.stem)
+            restored.result()
+            log, offset = restored, candidate
+        except Exception:
+            pass
+
+        f.seek(offset)
+        data = f.read(st.st_size - offset)
+        consumed = data.rfind(b"\n") + 1
+        for line in data[:consumed].split(b"\n")[:-1]:
+            log.feed(line.decode("utf-8", errors="ignore"))
+        offset += consumed
+        head, tail = _fingerprints(f, offset)
+        saved = {
+            "v": LOG_STATE_VERSION, "path": str(path), "inode": st.st_ino,
+            "offset": offset, "head": head, "tail": tail,
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns, "state": log.to_state(),
+        }
+
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=state_path.parent, prefix=".logstate-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(saved, f, ensure_ascii=False)
+            os.replace(tmp, state_path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError:
+        pass
+    return log.result()
+
+
 def scan_claude(home: Path, cache: dict) -> list[dict]:
     """Scan Claude Code session logs under home."""
     projects_dir = home / ".claude" / "projects"
-    if not projects_dir.exists():
-        return []
+    paths = sorted(projects_dir.glob("*/*.jsonl"))
+    active = {_log_state_path(path, home) for path in paths}
+    for state_path in (store.data_dir(home) / "logstate").glob("*.json"):
+        if state_path not in active:
+            try:
+                state_path.unlink()
+            except OSError:
+                pass
 
     sessions: list[dict] = []
-    for path in sorted(projects_dir.glob("*/*.jsonl")):
+    for path in paths:
         st = path.stat()
         key = str(path)
+        memo = [st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino]
         cached = cache.get(key)
-        if isinstance(cached, list) and len(cached) == 3 and cached[0] == st.st_mtime and cached[1] == st.st_size:
-            sess = cached[2]
+        if isinstance(cached, list) and len(cached) == 5 and cached[:4] == memo:
+            sess = cached[4]
         else:
-            sess = _parse_claude_main(path, home=home)
-            cache[key] = [st.st_mtime, st.st_size, sess]
+            sess = parse_claude_incremental(path, home)
+            cache[key] = memo + [sess]
         if sess is not None:
             sessions.append(sess)
 

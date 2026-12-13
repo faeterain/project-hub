@@ -59,7 +59,7 @@ class FinalReview(unittest.TestCase):
             data = json.loads(cache.read_text())
             data.pop("version")
             key = str(home / ".claude/projects/p/aaa.jsonl")
-            data[key][2]["title"] = "cũ"
+            data[key][-1]["title"] = "cũ"
             cache.write_text(json.dumps(data))
             sessions, _ = scan.scan_all(home, cache)
             self.assertNotEqual(next(s for s in sessions if s["id"] == "aaa")["title"], "cũ")
