@@ -48,6 +48,11 @@ def _work(times: list[int]) -> int:
     return sum(gap for a, b in zip(times, times[1:]) if 0 <= (gap := b - a) < 300_000_000)
 
 
+def _is_turn_file(path: str, turn_start_ts: float, end_ts: float) -> bool:
+    """Return True if path is an existing regular file touched in [turn_start-2s, end+600s]."""
+    return found.is_session_file(path, turn_start_ts + 58.0, end_ts)
+
+
 def _copy_state(items) -> dict:
     out = {}
     for k, v in items:
@@ -80,6 +85,10 @@ class ClaudeLog:
         self.window: list[int] = []
         self.evicted = False
         self.usage: dict[str, dict[str, int]] = {}
+        self.in_turn = False
+        self.last_prompt_t: int | None = None
+        self.turn_files: dict[str, str] = {}
+        self.turn_candidates: dict[str, str] = {}
 
     def to_state(self) -> dict:
         state = _copy_state((k, v) for k, v in vars(self).items() if k not in ("home", "session_id"))
@@ -107,11 +116,14 @@ class ClaudeLog:
             self.work_us += _work([oldest, self.window[0]])
             self.evicted = True
 
-    def _add_prompt(self, text: str) -> None:
+    def _add_prompt(self, text: str, t_us: int | None = None) -> None:
         self.prompt_count += 1
         if len(self.first_prompts) < 6:
             self.first_prompts.append(text)
         self.last_prompt = text
+        self.turn_files.clear()
+        self.turn_candidates.clear()
+        self.last_prompt_t = t_us if t_us is not None else self.max_t
 
     def feed(self, line: str) -> None:
         """Take one complete log line without its newline. Blank and invalid lines are ignored."""
@@ -139,25 +151,33 @@ class ClaudeLog:
         if o.get("isSidechain"):
             return
 
+        if rtype in ("api-request", "progress"):
+            self.in_turn = True
+        elif rtype == "system" and o.get("subtype") in ("stop_hook_summary", "turn_duration"):
+            self.in_turn = False
+
         if isinstance(o.get("cwd"), str) and o["cwd"]:
             self.last_cwd = o["cwd"]
             if not self.cwd:
                 self.cwd = self.last_cwd
         rec_cwd = self.last_cwd
 
+        t_us: int | None = None
         ts_raw = o.get("timestamp")
         if isinstance(ts_raw, str) and ts_raw:
             dt = _iso_utc(ts_raw)
             if dt is not None:
-                self._add_time((dt - _EPOCH) // _US)
+                t_us = (dt - _EPOCH) // _US
+                self._add_time(t_us)
                 self.last_ts = dt.isoformat()
 
         # a message typed while Claude was working is stored as a queued_command, not a user record
         a = o.get("attachment")
         if rtype == "attachment" and isinstance(a, dict) and a.get("type") == "queued_command" and (a.get("origin") or {}).get("kind") == "human":
+            self.in_turn = True
             queued = _text_of(a.get("prompt")).strip()
             if queued and not queued.startswith(PROMPT_SKIP):
-                self._add_prompt(queued)
+                self._add_prompt(queued, t_us)
                 self.chars += len(queued)
             return
 
@@ -169,8 +189,10 @@ class ClaudeLog:
         t = _text_of(c).strip()
         self.chars += len(t)
 
+        if rtype == "user":
+            self.in_turn = not t.startswith("[Request interrupted")
         if rtype == "user" and t and not o.get("isMeta") and not t.startswith(PROMPT_SKIP):
-            self._add_prompt(t)
+            self._add_prompt(t, t_us)
 
         if not o.get("isMeta") and t:
             clean = REMINDER_RE.sub("", t)
@@ -180,6 +202,14 @@ class ClaudeLog:
                     self.urls[u] = self.last_ts
 
         if rtype == "assistant":
+            sr = m.get("stop_reason")
+            has_tu = isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in c)
+            if sr in ("end_turn", "max_tokens", "stop_sequence", "refusal"):
+                self.in_turn = False
+            elif sr == "tool_use" or has_tu:
+                self.in_turn = True
+            else:
+                self.in_turn = False
             if isinstance(m.get("model"), str):
                 self.model = m["model"]
             mid = m.get("id")
@@ -195,6 +225,7 @@ class ClaudeLog:
                         entry[dst] += n
                         self.tokens += n
             found.collect_candidates(t, rec_cwd, self.home, self.last_ts, self.candidates)
+            found.collect_candidates(t, rec_cwd, self.home, self.last_ts, self.turn_candidates)
             for b in c if isinstance(c, list) else []:
                 if not isinstance(b, dict) or b.get("type") != "tool_use":
                     continue
@@ -204,10 +235,13 @@ class ClaudeLog:
                     fp = binp.get("file_path", "")
                     if isinstance(fp, str) and fp.lower().endswith(DOC_EXTS):
                         self.files[fp] = self.last_ts
+                        self.turn_files[fp] = self.last_ts
                 elif bname == "Bash":
                     cmd = binp.get("command", "")
                     if isinstance(cmd, str):
-                        found.collect_candidates(cmd, found.command_cwd(cmd, rec_cwd, self.home), self.home, self.last_ts, self.candidates)
+                        cmd_cwd = found.command_cwd(cmd, rec_cwd, self.home)
+                        found.collect_candidates(cmd, cmd_cwd, self.home, self.last_ts, self.candidates)
+                        found.collect_candidates(cmd, cmd_cwd, self.home, self.last_ts, self.turn_candidates)
 
     def result(self) -> dict | None:
         """Session row for everything fed so far. Leaves the accumulators untouched."""
@@ -229,6 +263,11 @@ class ClaudeLog:
                     del files[fp]
             except ValueError:
                 pass
+        turn_files = {p: a for p, a in self.turn_files.items() if p in files}
+        turn_start_ts = ((_EPOCH + timedelta(microseconds=self.last_prompt_t)).timestamp() if self.last_prompt_t is not None else start_ts)
+        for norm, at in self.turn_candidates.items():
+            if norm in files and _is_turn_file(norm, turn_start_ts, end_ts) and at >= turn_files.get(norm, ""):
+                turn_files[norm] = at
         total_us = self.work_us + _work(self.window)
         name = self.custom_title or self.ai_title or self.first_prompts[0][:70]
         head = (name + " " + " ".join(self.first_prompts[:3])).strip()
@@ -250,6 +289,8 @@ class ClaudeLog:
             "brief_tokens": brief_chars // 3,
             "full_tokens": self.chars // 3,
             "files": [{"path": p, "at": a} for p, a in files.items()],
+            "last_files": [{"path": p, "at": a} for p, a in turn_files.items()],
+            "in_turn": self.in_turn,
             "urls": [{"url": u, "at": a} for u, a in list(self.urls.items())[-25:]],
             "cwd": self.cwd,
             "head": head,

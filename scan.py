@@ -13,7 +13,17 @@ from claude_log import DOC_EXTS, PROMPT_SKIP, REMINDER_RE, TOKEN_KEYS, URL_RE, U
 
 LOG_STATE_VERSION = 1
 
-CACHE_VERSION = 7  # bump when parsing changes, so cached sessions are parsed again
+CACHE_VERSION = 8  # bump when parsing changes, so cached sessions are parsed again
+ACTIVE_TTL = 600  # seconds before a silent in-turn session stops showing as active
+
+
+def _with_claude_running(sess: dict | None, mtime: float, now: float) -> dict | None:
+    if sess is None:
+        return None
+    end_dt = _iso_utc(sess.get("end", ""))
+    end_ok = end_dt is not None and (now - end_dt.timestamp()) < ACTIVE_TTL
+    is_running = bool(sess.get("in_turn")) and (now - mtime) < ACTIVE_TTL and end_ok
+    return {**sess, "running": is_running}
 
 
 def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
@@ -22,7 +32,7 @@ def _parse_claude_main(path: Path, home: Path | None = None) -> dict | None:
         for line in f:
             if line.endswith("\n"):
                 log.feed(line)
-    return log.result()
+    return _with_claude_running(log.result(), path.stat().st_mtime, time.time())
 
 
 def _log_state_path(path: Path, home: Path) -> Path:
@@ -45,13 +55,13 @@ def _restore_log(state: dict, home: Path, session_id: str) -> ClaudeLog:
         raise ValueError("invalid parser state keys")
     for key, default in fresh.items():
         value = state[key]
-        if key in ("min_t", "max_t"):
+        if key in ("min_t", "max_t", "last_prompt_t"):
             valid = value is None or type(value) is int
         else:
             valid = type(value) is type(default)
         if not valid:
             raise ValueError("invalid parser state type")
-    for key in ("files", "urls", "candidates"):
+    for key in ("files", "urls", "candidates", "turn_files", "turn_candidates"):
         if any(not isinstance(k, str) or not isinstance(v, str) for k, v in state[key].items()):
             raise ValueError("invalid path state")
     if any(not isinstance(v, str) for v in state["first_prompts"]):
@@ -124,7 +134,7 @@ def parse_claude_incremental(path: Path, home: Path) -> dict | None:
                 os.unlink(tmp)
     except OSError:
         pass
-    return log.result()
+    return _with_claude_running(log.result(), st.st_mtime, time.time())
 
 
 def scan_claude(home: Path, cache: dict, warnings: list[str] | None = None) -> list[dict]:
@@ -157,6 +167,7 @@ def scan_claude(home: Path, cache: dict, warnings: list[str] | None = None) -> l
             pass
 
     sessions: list[dict] = []
+    now = time.time()
     for path in paths:
         try:
             st = path.stat()
@@ -175,7 +186,7 @@ def scan_claude(home: Path, cache: dict, warnings: list[str] | None = None) -> l
                 warnings.append(f"Claude: {path}: {e}")
             continue
         if sess is not None:
-            sessions.append(sess)
+            sessions.append(_with_claude_running(sess, st.st_mtime, now))
 
     return sessions
 
@@ -201,7 +212,61 @@ def _query_sqlite(path: Path, sql: str) -> list[tuple]:
         con.close()
 
 
-def _raw_row(sid: str, tool: str, sub: bool, title: str, end: str, tokens: int = 0, model: str = "", parent: str = "", cwd: str = "", head: str = "") -> dict:
+def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+
+
+def _codex_rollout_running(rollout_path: str, now: float) -> bool:
+    if not rollout_path:
+        return False
+    try:
+        st = os.stat(rollout_path)
+    except OSError:
+        return False
+    if (now - st.st_mtime) >= ACTIVE_TTL:
+        return False
+    for tail_bytes in (262_144, 2_097_152):
+        read_len = min(st.st_size, tail_bytes)
+        if read_len <= 0:
+            return False
+        try:
+            with open(rollout_path, "rb") as f:
+                if read_len < st.st_size:
+                    f.seek(st.st_size - read_len)
+                raw = f.read(read_len)
+        except OSError:
+            return False
+        lines = raw.decode("utf-8", errors="ignore").splitlines()
+        if read_len < st.st_size and lines:
+            lines = lines[1:]
+        saw_json = False
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            saw_json = True
+            otype = obj.get("type")
+            pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+            ptype = pl.get("type")
+            if otype == "event_msg" and ptype in ("task_complete", "turn_aborted"):
+                return False
+            if (otype == "event_msg" and ptype in (
+                "task_started", "user_message", "agent_reasoning",
+                "item_completed", "exec_command_begin", "exec_command_end",
+            )) or otype == "response_item":
+                return True
+        if saw_json or read_len >= st.st_size:
+            break
+    return False
+
+
+def _raw_row(sid: str, tool: str, sub: bool, title: str, end: str, tokens: int = 0, model: str = "", parent: str = "", cwd: str = "", head: str = "", running: bool = False) -> dict:
     clean_title = " ".join(title.split())[:90] or "(không tên)"
     return {
         "id": sid,
@@ -219,6 +284,8 @@ def _raw_row(sid: str, tool: str, sub: bool, title: str, end: str, tokens: int =
         "brief_tokens": 0,
         "full_tokens": 0,
         "files": [],
+        "last_files": [],
+        "running": running,
         "urls": [],
         "cwd": cwd,
         "head": head or clean_title,
@@ -230,18 +297,31 @@ def scan_codex(home: Path) -> list[dict]:
     db = home / ".codex" / "state_5.sqlite"
     if not db.exists():
         return []
-    spawned = dict(_query_sqlite(db, "select child_thread_id, parent_thread_id from thread_spawn_edges"))
-    rows = _query_sqlite(
-        db,
-        "select id, coalesce(nullif(name,''), title), first_user_message, cwd, updated_at, tokens_used, source, originator, model from threads",
-    )
+    con = open_ro(db)
+    try:
+        cols = _table_columns(con, "threads")
+        spawned = dict(con.execute("select child_thread_id, parent_thread_id from thread_spawn_edges").fetchall())
+        rollout_col = "rollout_path" if "rollout_path" in cols else "''"
+        rows = con.execute(
+            f"select id, coalesce(nullif(name,''), title), first_user_message, cwd, updated_at, tokens_used, source, originator, model, {rollout_col} from threads",
+        ).fetchall()
+    finally:
+        con.close()
     sessions = []
-    for sid, title, first, cwd, updated, tokens, source, origin, model in rows:
+    now = time.time()
+    for sid, title, first, cwd, updated, tokens, source, origin, model, rollout_path in rows:
         name = title or first or ""
         is_sub = (source or "").startswith('{"subagent') or origin == "codex_exec"
         end = datetime.fromtimestamp(updated, timezone.utc).isoformat() if updated is not None else ""
         head = (name + " " + (first or "")[:800]).strip()
-        sessions.append(_raw_row(sid, "Codex", is_sub, name, end, tokens or 0, model or "", spawned.get(sid, ""), cwd or "", head))
+        running = (
+            not is_sub
+            and bool(rollout_path)
+            and updated is not None
+            and (now - updated) < ACTIVE_TTL + 300
+            and _codex_rollout_running(str(rollout_path), now)
+        )
+        sessions.append(_raw_row(sid, "Codex", is_sub, name, end, tokens or 0, model or "", spawned.get(sid, ""), cwd or "", head, running=running))
     return sessions
 
 
@@ -252,16 +332,26 @@ def scan_agy(home: Path, warnings: list[str] | None = None) -> list[dict]:
     for d in ("antigravity", "antigravity-cli"):
         db = home / ".gemini" / d / "conversation_summaries.db"
         try:
-            rows = _query_sqlite(
-                db,
-                "select conversation_id, title, preview, workspace_uris, last_modified_time, nesting_depth, parent_conversation_id from conversation_summaries",
-            )
+            if not db.exists():
+                rows = []
+            else:
+                con = open_ro(db)
+                try:
+                    cols = _table_columns(con, "conversation_summaries")
+                    status_col = "status" if "status" in cols else "''"
+                    nfi_col = "not_fully_idle" if "not_fully_idle" in cols else "0"
+                    killed_col = "killed" if "killed" in cols else "0"
+                    rows = con.execute(
+                        f"select conversation_id, title, preview, workspace_uris, last_modified_time, nesting_depth, parent_conversation_id, {status_col}, {nfi_col}, {killed_col} from conversation_summaries",
+                    ).fetchall()
+                finally:
+                    con.close()
         except Exception as e:
             if warnings is None:
                 raise
             warnings.append(f"agy ({d}): {e}")
             continue
-        for sid, title, preview, uris, modified, depth, parent in rows:
+        for sid, title, preview, uris, modified, depth, parent, status, not_fully_idle, killed in rows:
             if sid in seen:
                 continue
             seen.add(sid)
@@ -278,7 +368,8 @@ def scan_agy(home: Path, warnings: list[str] | None = None) -> list[dict]:
                 dt = _iso_utc(str(modified))
                 end = dt.isoformat() if dt is not None else ""
             head = (name + " " + (preview or "")[:800]).strip()
-            sessions.append(_raw_row(sid, "agy", is_sub, name, end, parent=parent or "", cwd=cwd, head=head))
+            running = (not is_sub) and (not bool(killed)) and (status == "CASCADE_RUN_STATUS_RUNNING" or bool(not_fully_idle))
+            sessions.append(_raw_row(sid, "agy", is_sub, name, end, parent=parent or "", cwd=cwd, head=head, running=running))
     return sessions
 
 

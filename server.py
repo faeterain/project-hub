@@ -21,7 +21,30 @@ import scan
 import store
 import watch
 
-_PAGE_PATH = Path(__file__).resolve().parent / "page.html"
+_ROOT = Path(__file__).resolve().parent
+_PAGE_PATH = _ROOT / "page.html"
+_UI_DIR = _ROOT / "ui"
+_STYLE_PATH = _UI_DIR / "style.css"
+_SCRIPT_PATHS = (
+    _UI_DIR / "sync.js",
+    _UI_DIR / "sidebar.js",
+    _UI_DIR / "dialogs.js",
+    _UI_DIR / "viewer.js",
+    _UI_DIR / "sessions.js",
+)
+_ICONS = {
+    "/icon.svg": (_UI_DIR / "icon.svg", "image/svg+xml"),
+    "/favicon.ico": (_UI_DIR / "favicon.ico", "image/x-icon"),
+    "/apple-touch-icon.png": (_UI_DIR / "apple-touch-icon.png", "image/png"),
+}
+
+
+def render_page(token: str) -> str | None:
+    if not _PAGE_PATH.exists() or not _STYLE_PATH.exists() or any(not p.exists() for p in _SCRIPT_PATHS):
+        return None
+    style = _STYLE_PATH.read_text(encoding="utf-8")
+    script = "\n".join(p.read_text(encoding="utf-8") for p in _SCRIPT_PATHS).replace("__TOKEN__", token)
+    return _PAGE_PATH.read_text(encoding="utf-8").replace("__STYLE__", style, 1).replace("__SCRIPT__", script, 1)
 
 
 def _qs_first(qs: dict[str, list[str]], key: str, default: str = "") -> str:
@@ -223,11 +246,24 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._guard(path):
             return
         if path == "/":
-            if not _PAGE_PATH.exists():
+            html = render_page(self.server.token)
+            if html is None:
                 self._send_json(404, {"error": "page.html not found"})
                 return
-            html = _PAGE_PATH.read_text(encoding="utf-8").replace("__TOKEN__", self.server.token)
             self._send_html(200, html)
+            return
+        if path in _ICONS:
+            asset_path, ctype = _ICONS[path]
+            if not asset_path.is_file():
+                self._send_json(404, {"error": "Icon not found"})
+                return
+            raw = asset_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(raw)
             return
         if path == "/api/ping":
             self._send_json(200, {"app": "project-hub"})

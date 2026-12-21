@@ -1,2 +1,10 @@
 __pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+.DS_Store
+*.log
 reports/
+.superpowers/
+design-system/

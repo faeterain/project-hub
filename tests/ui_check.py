@@ -1350,6 +1350,104 @@ def check_paginated(browser, url, home, srv, out) -> None:
     print("paginated ok")
 
 
+def check_look(browser, url, out) -> None:
+    """The opt-in Clear look: keyboard switch, survives reload, readable on every screen, and reversible."""
+    page = browser.new_page(viewport={"width": 1440, "height": 1000}, reduced_motion="reduce")
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    look = "() => document.documentElement.getAttribute('data-look')"
+    thumb = """() => { const t = document.querySelector('.tabs button[aria-selected=true]'), i = document.querySelector('.tab-indicator');
+        return Math.abs(t.getBoundingClientRect().left - i.getBoundingClientRect().left) + Math.abs(t.offsetWidth - i.offsetWidth) }"""
+
+    def readable(label):
+        page.mouse.move(1439, 999)
+        page.wait_for_timeout(400)
+        page.screenshot(path=f"{out}/clear_{label}.png")
+        low = page.evaluate(CONTRAST)
+        assert not low, (label, low)
+
+    page.goto(url)
+    page.wait_for_selector("nav button")
+    page.click("nav button:has-text('C-CodeX')")
+    page.wait_for_selector("tr.s")
+    switch = page.locator(".look-toggle")
+    assert switch.get_attribute("aria-checked") == "false"
+    switch.focus()
+    page.keyboard.press("Space")
+    assert page.evaluate(look) == "clear" and switch.get_attribute("aria-checked") == "true"
+    assert page.evaluate(thumb) <= 2, "tab indicator was not repositioned after the switch"
+    page.reload()
+    page.wait_for_selector("nav button")
+    assert page.evaluate(look) == "clear", "the look was not remembered"
+    page.click("nav button:has-text('C-CodeX')")
+    page.wait_for_selector("tr.s")
+    readable("overview")
+    # state rules must survive the look's own rules (specificity)
+    state = page.evaluate("""() => {
+        const i = document.querySelector('input[type=search]'), css = () => getComputedStyle(i).boxShadow;
+        const radius = getComputedStyle(i).borderTopLeftRadius;
+        i.style.transition = 'none';  // read the target value, not the 140ms transition
+        i.setAttribute('aria-invalid', 'true'); i.blur(); const rest = css(); i.focus(); const focus = css();
+        i.removeAttribute('aria-invalid'); i.blur();
+        return {radius, rest, focus} }""")
+    assert state["radius"] == "11px", state
+    assert "220, 38, 38" in state["rest"] and "220, 38, 38" in state["focus"], state
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("document.querySelector('nav').scrollLeft = 9999")
+    assert page.locator(".look-toggle").bounding_box()["x"] >= 0, "switch scrolled out of the project strip"
+    page.set_viewport_size({"width": 1440, "height": 1000})
+    page.click("tr.s >> nth=0")
+    page.wait_for_selector("tr.d")
+    readable("expanded")
+    page.click(".tabs button >> nth=1")
+    readable("docs")
+    page.click("#results .doc-name:has-text('plan.md') >> nth=0")
+    page.wait_for_selector("dialog.viewer iframe")
+    page.frame_locator("dialog.viewer iframe").locator("h1").wait_for()
+    frame = page.locator("dialog.viewer iframe").element_handle().content_frame()
+    assert frame.evaluate("document.documentElement.getAttribute('data-look')") == "clear"
+    assert frame.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(255, 255, 255)"
+    assert page.locator(".vfont").is_visible()
+    assert page.locator(".vfont-val").inner_text() == "15px"
+    assert frame.evaluate("getComputedStyle(document.body).fontSize") == "15px"
+    page.get_by_role("button", name="Tăng cỡ chữ", exact=True).click()
+    page.get_by_role("button", name="Tăng cỡ chữ", exact=True).click()
+    assert page.locator(".vfont-val").inner_text() == "18px"
+    frame.wait_for_function("() => getComputedStyle(document.body).fontSize === '18px'")
+    page.get_by_role("button", name="Giảm cỡ chữ", exact=True).click()
+    assert page.locator(".vfont-val").inner_text() == "16px"
+    frame.wait_for_function("() => getComputedStyle(document.body).fontSize === '16px'")
+    low = page.evaluate(CONTRAST)
+    assert not low, ("viewer", low)
+    page.keyboard.press("Escape")
+    page.wait_for_selector("dialog.viewer", state="detached")
+    page.click("#results .doc-name:has-text('plan.md') >> nth=0")
+    page.wait_for_selector("dialog.viewer iframe")
+    page.frame_locator("dialog.viewer iframe").locator("h1").wait_for()
+    frame = page.locator("dialog.viewer iframe").element_handle().content_frame()
+    assert page.locator(".vfont-val").inner_text() == "16px"
+    assert frame.evaluate("getComputedStyle(document.body).fontSize") == "16px"
+    page.locator(".vfont-val").click()
+    assert page.locator(".vfont-val").inner_text() == "15px"
+    frame.wait_for_function("() => getComputedStyle(document.body).fontSize === '15px'")
+    page.screenshot(path=f"{out}/clear_md.png")
+    page.evaluate("applyLook(false)")
+    frame.wait_for_function("() => document.documentElement.getAttribute('data-look') === 'default'")
+    assert frame.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(17, 24, 39)"
+    page.evaluate("applyLook(true)")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("dialog.viewer", state="detached")
+    page.click("nav .newfolder")
+    page.wait_for_selector("dialog[open]")
+    readable("dialog")
+    page.keyboard.press("Escape")
+    page.click(".look-toggle")
+    assert page.evaluate(look) == "default"
+    assert not errors, errors
+    page.close()
+    print("look ok")
+
+
 def main(out: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         home = make_home(Path(tmp))
@@ -1451,6 +1549,7 @@ def main(out: str) -> None:
                 check_viewer_stale(browser, url, home, srv, out)
                 check_sync(browser, url, home, srv, out)
                 check_paginated(browser, url, home, srv, out)
+                check_look(browser, url, out)
                 browser.close()
         finally:
             srv.sync.stop()

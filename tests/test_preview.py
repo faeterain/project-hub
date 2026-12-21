@@ -389,5 +389,23 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(c2.kwargs["timeout"], 40)
 
 
+    def test_markdown_expands_content_width_when_fullscreen_wide(self):
+        _, body = self._view(self.files["md"])
+        status, _, html = self._raw_req("GET", body["url"], token=None)
+        self.assertEqual(status, 200)
+        self.assertIn(b"@media (min-width:1060px){.doc{max-width:min(1600px,100%)", html)
+
+    def test_markdown_and_text_support_clear_look_and_live_message(self):
+        for key in ("md", "csv"):
+            _, body = self._view(self.files[key])
+            status, _, html = self._raw_req("GET", body["url"], token=None)
+            self.assertEqual(status, 200, key)
+            self.assertIn(b':root[data-look="clear"]', html, key)
+            self.assertIn(b'--doc-size', html, key)
+            self.assertIn(b'URLSearchParams(location.hash.slice(1))', html, key)
+            self.assertIn(b'hubLook', html, key)
+            self.assertIn(b'hubFontSize', html, key)
+
+
 if __name__ == "__main__":
     unittest.main()

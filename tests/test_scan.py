@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -473,6 +474,95 @@ class SnapshotIncremental(unittest.TestCase):
             self.assertEqual(second.read_text(), full.read_text())
             self.assertEqual(len(list((state_dir / "logstate").glob("*.json"))), 3)
             self.assertFalse(store.data_dir(home).exists())
+
+
+class RunningDetection(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = make_home(Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_claude_running_requires_recent_in_turn(self):
+        now = time.time()
+        live_iso = datetime.fromtimestamp(now - 30, timezone.utc).isoformat()
+        live = self.home / ".claude/projects/p/live.jsonl"
+        live.write_text(
+            "\n".join([
+                json.dumps({"type": "user", "timestamp": live_iso, "cwd": str(self.home / "Work/CCodex"), "message": {"content": "Đang chạy"}}),
+                json.dumps({"type": "assistant", "timestamp": live_iso, "message": {"id": "m_live", "model": "claude-sonnet-4-6", "stop_reason": "tool_use", "usage": {"input_tokens": 5, "output_tokens": 2}, "content": []}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(live, (now, now))
+        cache = {}
+        rows = {s["id"]: s for s in scan.scan_claude(self.home, cache)}
+        self.assertTrue(rows["live"]["running"])
+        # Fixture aaa ends in 2026-12-11 (past TTL), so running is False
+        self.assertFalse(rows["aaa"]["running"])
+
+        # After end_turn + stop_hook_summary, running flips to False
+        with live.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": live_iso, "message": {"id": "m_done", "stop_reason": "end_turn", "content": [{"type": "text", "text": "xong"}]}}) + "\n")
+            f.write(json.dumps({"type": "system", "subtype": "stop_hook_summary", "timestamp": live_iso}) + "\n")
+        rows_after = {s["id"]: s for s in scan.scan_claude(self.home, cache)}
+        self.assertFalse(rows_after["live"]["running"])
+
+    def test_codex_rollout_running_and_large_task_complete(self):
+        now = int(time.time())
+        rollout_live = self.home / ".codex/sessions/2026/12/14/rollout-live.jsonl"
+        rollout_done = self.home / ".codex/sessions/2026/12/14/rollout-done.jsonl"
+        rollout_live.parent.mkdir(parents=True, exist_ok=True)
+        rollout_live.write_text(
+            "\n".join([
+                json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}),
+                json.dumps({"type": "response_item", "payload": {"type": "message"}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        # > 20KB task_complete line must still be detected as complete
+        rollout_done.write_text(
+            "\n".join([
+                json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "x" * 24_000}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        db = self.home / ".codex/state_5.sqlite"
+        with sqlite3.connect(db) as con:
+            con.execute("ALTER TABLE threads ADD COLUMN rollout_path TEXT")
+            con.execute(
+                "INSERT INTO threads (id, name, title, first_user_message, cwd, updated_at, tokens_used, source, originator, model, rollout_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("codex-live", "", "Codex live", "go", str(self.home / "Work/CCodex"), now, 100, "cli", "codex_cli", "gpt-5", str(rollout_live)),
+            )
+            con.execute(
+                "INSERT INTO threads (id, name, title, first_user_message, cwd, updated_at, tokens_used, source, originator, model, rollout_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("codex-done", "", "Codex done", "done", str(self.home / "Work/CCodex"), now, 100, "cli", "codex_cli", "gpt-5", str(rollout_done)),
+            )
+        rows = {s["id"]: s for s in scan.scan_codex(self.home)}
+        self.assertTrue(rows["codex-live"]["running"])
+        self.assertFalse(rows["codex-done"]["running"])
+        self.assertFalse(rows["codex-main"]["running"])
+
+    def test_agy_status_columns(self):
+        db = self.home / ".gemini/antigravity/conversation_summaries.db"
+        with sqlite3.connect(db) as con:
+            con.execute("ALTER TABLE conversation_summaries ADD COLUMN status TEXT")
+            con.execute("ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle INTEGER DEFAULT 0")
+            con.execute("ALTER TABLE conversation_summaries ADD COLUMN killed INTEGER DEFAULT 0")
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("agy-live", "Running task", "Working", json.dumps([f"file://{self.home / 'Work/CCodex'}"]), "2026-12-14T06:00:00Z", 0, "", "CASCADE_RUN_STATUS_RUNNING", 1, 0),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("agy-killed", "Killed task", "Stopped", json.dumps([f"file://{self.home / 'Work/CCodex'}"]), "2026-12-14T06:00:00Z", 0, "", "CASCADE_RUN_STATUS_RUNNING", 1, 1),
+            )
+        rows = {s["id"]: s for s in scan.scan_agy(self.home)}
+        self.assertTrue(rows["agy-live"]["running"])
+        self.assertFalse(rows["agy-killed"]["running"])
+        self.assertFalse(rows["agy-1"]["running"])
 
 
 if __name__ == "__main__":

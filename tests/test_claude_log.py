@@ -77,6 +77,8 @@ class Fixture(unittest.TestCase):
                 "brief_tokens": brief_chars // 3,
                 "full_tokens": (22 + 94 + 22) // 3,
                 "files": [{"path": plan, "at": "2026-12-11T04:01:00+00:00"}],
+                "last_files": [],
+                "in_turn": True,
                 "urls": [{"url": "https://github.com/obra/superpowers", "at": "2026-12-11T04:01:00+00:00"}],
                 "cwd": str(self.home / "Work/CCodex"),
                 "head": "Tên tự đặt Lập kế hoạch cho dự án Cập nhật thêm chi tiết",
@@ -346,6 +348,72 @@ class Usage(unittest.TestCase):
         self.assertEqual(single["usage"], expected)
         self.assertEqual(resumed, single)
         self.assertEqual(sum(sum(u.values()) for u in single["usage"].values()), single["tokens"])
+
+    def test_in_turn_transitions_and_last_turn_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            old_doc = str(home / "Work/CCodex/old.md")
+            new_doc = str(home / "Work/CCodex/new.md")
+            lines = [
+                json.dumps({
+                    "type": "user",
+                    "timestamp": "2026-12-11T05:00:00Z",
+                    "cwd": str(home / "Work/CCodex"),
+                    "message": {"content": "Lượt 1"},
+                }),
+                json.dumps({
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T05:00:10Z",
+                    "message": {
+                        "id": "t1",
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                        "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": old_doc}}],
+                    },
+                }),
+            ]
+            log = fed(lines, ClaudeLog(home, "turn-test"))
+            self.assertTrue(log.result()["in_turn"])
+            self.assertEqual([f["path"] for f in log.result()["last_files"]], [old_doc])
+
+            # Ending turn 1 clears in_turn, even when trailing metadata lines follow
+            lines_end = lines + [
+                json.dumps({
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T05:00:20Z",
+                    "message": {"id": "t1b", "model": "claude-sonnet-4-6", "stop_reason": "end_turn", "content": [{"type": "text", "text": "xong"}]},
+                }),
+                json.dumps({"type": "system", "subtype": "stop_hook_summary", "timestamp": "2026-12-11T05:00:21Z"}),
+                json.dumps({"type": "cost-state"}),
+            ]
+            log2 = reload(fed(lines_end[:2], ClaudeLog(home, "turn-test")), home, "turn-test")
+            log2 = fed(lines_end[2:], log2)
+            self.assertFalse(log2.result()["in_turn"])
+
+            # Turn 2 resets last_files to documents touched in turn 2 only; [Request interrupted stops in_turn
+            lines_t2 = [
+                json.dumps({"type": "user", "timestamp": "2026-12-11T05:01:00Z", "message": {"content": "Lượt 2"}}),
+                json.dumps({
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T05:01:05Z",
+                    "message": {
+                        "id": "t2",
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                        "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": new_doc}}],
+                    },
+                }),
+            ]
+            log3 = reload(log2, home, "turn-test")
+            res_t2 = fed(lines_t2, log3).result()
+            self.assertTrue(res_t2["in_turn"])
+            self.assertEqual([f["path"] for f in res_t2["last_files"]], [new_doc])
+            self.assertEqual({f["path"] for f in res_t2["files"]}, {old_doc, new_doc})
+
+            log3.feed(json.dumps({"type": "user", "timestamp": "2026-12-11T05:01:10Z", "message": {"content": "[Request interrupted by user]"}}))
+            self.assertFalse(log3.result()["in_turn"])
 
 
 if __name__ == "__main__":

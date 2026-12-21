@@ -17,6 +17,8 @@ _SUMMARY_DEFAULTS = {
     "last": "",
     "brief_tokens": 0,
     "full_tokens": 0,
+    "running": False,
+    "last_files": [],
 }
 
 
@@ -107,6 +109,7 @@ def _collect(
 def session_summary(s: dict) -> dict:
     """Return session metadata with file, draft, and URL counts instead of full lists."""
     out = {k: s.get(k, default) for k, default in _SUMMARY_DEFAULTS.items()}
+    out["last_files"] = list(out["last_files"])[:12]
     files = s.get("files") or ()
     out["n_files"] = len(files)
     out["n_drafts"] = sum(1 for f in files if f.get("draft"))

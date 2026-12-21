@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import re
 import tempfile
 import threading
@@ -279,8 +280,11 @@ class HubUI(unittest.TestCase):
         row = p2.locator('tr.s[data-id="aaa"]')
         expect(row).to_be_visible()
 
+        # Banner must not have "Chép lệnh mở lại"; expanded session row holds secondary copy button
+        expect(p2.locator(".resume").get_by_text("Chép lệnh mở lại", exact=True)).to_have_count(0)
+        row.press("Enter")
         # Copy resume command with clipboard missing -> modal dialog with preselected readonly input
-        p2.get_by_text("Chép lệnh mở lại", exact=True).first.click()
+        p2.locator("tr.d .foot").get_by_text("Chép lệnh mở lại", exact=True).click()
         ro = p2.locator("dialog [readonly]")
         expect(ro).to_have_value("claude --resume aaa")
         self.assertEqual(
@@ -291,7 +295,6 @@ class HubUI(unittest.TestCase):
         expect(p2.locator("dialog")).to_have_count(0)
 
         # Copy document path with clipboard missing -> readonly dialog
-        row.press("Enter")
         p2.locator('tr.d button[title="Chép đường dẫn"]').first.click()
         expect(p2.locator("dialog [readonly]")).to_have_value(re.compile(r"plan\.md$"))
         p2.locator("dialog").get_by_role("button", name="Đóng", exact=True).click()
@@ -338,10 +341,11 @@ class HubUI(unittest.TestCase):
         p2.unroute("**/api/pin")
         p2.close()
 
-        # Rapid copy keeps button width and cancels previous timer
+        # Rapid copy inside expanded row keeps button width and cancels previous timer
         page, row = self.page, self.row
         page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: {writeText: () => Promise.resolve()}, configurable: true})")
-        btn = page.locator(".resume button.primary")
+        row.press("Enter")
+        btn = page.locator("tr.d .foot button").first
         w0 = btn.bounding_box()["width"]
         btn.click()
         expect(btn).to_have_text("Đã chép")
@@ -352,6 +356,7 @@ class HubUI(unittest.TestCase):
         page.wait_for_timeout(700)
         self.assertEqual(btn.inner_text(), "Đã chép")
         expect(btn).to_have_text("Chép lệnh mở lại")
+        row.press("Enter")
 
         self.assertEqual(js_dialogs, [])
         self.assertEqual(page_errors, [])
@@ -696,6 +701,89 @@ class HubUI(unittest.TestCase):
             tp.screenshot(path=str(screens / "motion_mobile.png"))
         finally:
             touch_ctx.close()
+
+        self.assertEqual(self.js_dialogs, [])
+        self.assertEqual(self.page_errors, [])
+
+    def test_live_dot_and_last_turn_docs(self):
+        from datetime import datetime, timezone
+        import time
+
+        now = time.time()
+        live_iso = datetime.fromtimestamp(now - 20, timezone.utc).isoformat()
+        early_md = self.home / "Work/CCodex/earlier-turn.md"
+        latest_md = self.home / "Work/CCodex/latest-turn.md"
+        early_md.write_text("# Earlier\n", encoding="utf-8")
+        latest_md.write_text("# Latest\n", encoding="utf-8")
+
+        live_log = self.home / ".claude/projects/p/live-ui.jsonl"
+        write_jsonl(
+            live_log,
+            [
+                {
+                    "type": "user",
+                    "timestamp": datetime.fromtimestamp(now - 120, timezone.utc).isoformat(),
+                    "cwd": str(self.home / "Work/CCodex"),
+                    "message": {"content": "Lượt trước"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": datetime.fromtimestamp(now - 110, timezone.utc).isoformat(),
+                    "message": {
+                        "id": "m_early",
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 20, "output_tokens": 10},
+                        "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": str(early_md)}}],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": live_iso,
+                    "message": {"content": "Lượt mới nhất"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": live_iso,
+                    "message": {
+                        "id": "m_last",
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 20, "output_tokens": 10},
+                        "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": str(latest_md)}}],
+                    },
+                },
+            ],
+        )
+        os.utime(live_log, (now, now))
+        self.srv.sync.invalidate()
+
+        page = self.page
+        page.goto(self.url)
+        page.locator("nav button.proj", has_text="C-CodeX").click()
+
+        # Live dot renders in session row and resume banner, respecting reduced-motion
+        sess_dot = page.locator('tr.s[data-id="live-ui"] .live-dot')
+        expect(sess_dot).to_be_visible()
+        expect(page.locator(".resume .live-dot")).to_be_visible()
+        expect(page.locator(".resume .live-label")).to_contain_text("Đang làm việc")
+        expect(page.locator(".resume").get_by_text("Chép lệnh mở lại", exact=True)).to_have_count(0)
+
+        page.emulate_media(reduced_motion="no-preference")
+        anim_name = sess_dot.evaluate("el => getComputedStyle(el, '::before').animationName")
+        self.assertEqual(anim_name, "live-pulse")
+        page.emulate_media(reduced_motion="reduce")
+        anim_reduced = sess_dot.evaluate("el => getComputedStyle(el, '::before').animationName")
+        self.assertEqual(anim_reduced, "none")
+
+        # Only the latest-turn document shows inside Làm tiếp từ đây, and clicking it opens the viewer
+        expect(page.locator(".resume .resume-doc", has_text="latest-turn.md")).to_be_visible()
+        expect(page.locator(".resume .resume-doc", has_text="earlier-turn.md")).to_have_count(0)
+        page.locator(".resume .resume-doc", has_text="latest-turn.md").click()
+        expect(page.locator("dialog.viewer")).to_be_visible()
+        expect(page.locator("dialog.viewer .vhead")).to_contain_text("latest-turn.md")
+        page.locator("dialog.viewer").get_by_role("button", name="Đóng", exact=True).click()
+        expect(page.locator("dialog.viewer")).to_have_count(0)
 
         self.assertEqual(self.js_dialogs, [])
         self.assertEqual(self.page_errors, [])

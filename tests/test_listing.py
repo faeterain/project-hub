@@ -192,6 +192,8 @@ class ListingTests(unittest.TestCase):
                 "last",
                 "brief_tokens",
                 "full_tokens",
+                "running",
+                "last_files",
                 "n_files",
                 "n_drafts",
                 "n_urls",

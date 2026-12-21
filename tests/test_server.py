@@ -564,6 +564,32 @@ class ServerTests(unittest.TestCase):
         v6 = self.get("/api/version")[1]["version"]
         self.assertGreater(v6, v5)
 
+    def test_website_icons_served_with_expected_headers(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        host = f"127.0.0.1:{self.port}"
+        try:
+            conn.request("GET", "/", headers={"Host": host})
+            r = conn.getresponse()
+            html = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            for ref in ('href="/icon.svg"', 'href="/favicon.ico"', 'href="/apple-touch-icon.png"'):
+                self.assertIn(ref, html)
+
+            for path, ctype, magic in (
+                ("/icon.svg", "image/svg+xml", b"<svg"),
+                ("/favicon.ico", "image/x-icon", b"\x00\x00\x01\x00"),
+                ("/apple-touch-icon.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+            ):
+                conn.request("GET", path, headers={"Host": host})
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(resp.status, 200, path)
+                self.assertEqual(resp.getheader("Content-Type"), ctype, path)
+                self.assertEqual(resp.getheader("Content-Length"), str(len(body)), path)
+                self.assertTrue(body.startswith(magic), path)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

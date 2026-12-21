@@ -2,13 +2,15 @@
 import shutil
 import subprocess
 import unittest
-from pathlib import Path
+
+import server
 
 
 @unittest.skipUnless(shutil.which("node"), "Node is needed for JavaScript checks")
 class PageFetchTests(unittest.TestCase):
     def run_js(self, body):
-        source = (Path(__file__).resolve().parents[1] / "page.html").read_text()
+        source = server.render_page("__TOKEN__")
+        self.assertIsNotNone(source)
         script = source.split("<script>")[1].split("</script>")[0]
         script = script.replace("load().then(startSync);", "")
         harness = """

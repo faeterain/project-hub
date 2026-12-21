@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 import threading
 import time
@@ -28,6 +29,17 @@ def signature(home: Path) -> tuple[tuple[str, int | None, int | None, int | None
         codex_dir / "state_5.sqlite-wal",
         codex_dir / "thread_history_1.sqlite-wal",
     ])
+    codex_sessions = codex_dir / "sessions"
+    if codex_sessions.exists():
+        seen_days: set[str] = set()
+        for dt in (datetime.now(), datetime.now(timezone.utc)):
+            rel = dt.strftime("%Y/%m/%d")
+            if rel in seen_days:
+                continue
+            seen_days.add(rel)
+            day_dir = codex_sessions / rel
+            if day_dir.exists():
+                paths.extend(sorted(day_dir.glob("*.jsonl")))
 
     for d in ("antigravity", "antigravity-cli"):
         db = home / ".gemini" / d / "conversation_summaries.db"

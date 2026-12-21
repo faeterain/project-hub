@@ -11,7 +11,7 @@ UNKNOWN = "Chưa phân loại"
 PROJECT_RULES: list[tuple[str, tuple[str, ...], re.Pattern[str]]] = [
     ("C-CodeX", ("Work/ZP/formbuilder-main/ccodex", "Work/CCodex"), re.compile(r"c-?codex")),
     ("ZP TH EDI", ("Work/ZP/formbuilder-main/zp",), re.compile(r"workato|thedi|formbuilder|rama\b")),
-    ("Presale", ("Work/ZP/formbuilder-main/my-presale",), re.compile(r"presale|proposal|deal\b")),
+    ("Presale", ("Work/ZP/formbuilder-main/my-presale", "Work/presale-hub"), re.compile(r"presale|proposal|deal\b")),
     ("Web / Dojo", ("Work/ZP/formbuilder-main/web",), re.compile(r"dojo|portal")),
     ("Personal", ("Work/ZP/formbuilder-main/personal", "Work/wearos", "Work/newtab-ext"), re.compile(r"\bcv\b|phỏng vấn|pet ")),
 ]

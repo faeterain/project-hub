@@ -15,7 +15,7 @@ from urllib.parse import quote, unquote
 
 import store
 
-RENDERER_VERSION = "fullscreen-1"
+RENDERER_VERSION = "fullscreen-5"
 MAX_FILE_BYTES = 50 * 1024 * 1024
 SUBPROCESS_TIMEOUT = 40
 MAX_PNG_WORKERS = 8
@@ -54,29 +54,50 @@ _LOCKS_GUARD = threading.Lock()
 _KEY_LOCKS: dict[str, threading.Lock] = {}
 
 _DOC_CSS = (
-    ":root{color-scheme:dark}*{box-sizing:border-box}"
-    "body{margin:0;background:#121211;color:#f3f2ee;"
-    'font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}'
+    ":root{color-scheme:dark;--bg:#111827;--text:#F8FAFC;--muted:#CBD5E1;--line:#1E293B;--quote-line:#334155;--code-bg:#0B101B;--link:#60A5FA}"
+    ':root[data-look="clear"]{color-scheme:light;--bg:#FFFFFF;--text:#111113;--muted:#3F434A;--line:#E8E9EC;--quote-line:#CBD5E1;--code-bg:#F4F4F3;--link:#15803D}'
+    "*{box-sizing:border-box}"
+    "body{margin:0;background:var(--bg);color:var(--text);"
+    'font:var(--doc-size,15px)/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","IBM Plex Sans","Inter","Segoe UI",system-ui,sans-serif}'
+    "@media (prefers-reduced-motion:no-preference){body{transition:background-color 160ms ease,color 160ms ease}}"
     ".doc{max-width:820px;margin:0 auto;padding:24px 20px;overflow-wrap:break-word}"
+    "@media (min-width:1060px){.doc{max-width:min(1600px,100%);padding:28px clamp(32px,4vw,72px)}}"
     "h1,h2,h3,h4{line-height:1.3;margin:1.3em 0 .5em}"
-    "a{color:#7cb7ff}"
-    "pre{overflow-x:auto;padding:12px 14px;border-radius:6px;background:#1c1c1a;border:1px solid #2e2e2a}"
-    "code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em}"
-    "pre code{font-size:.88em}"
+    "a{color:var(--link)}"
+    "hr{border:0;border-top:1px solid var(--line);margin:1.5em 0}"
+    "pre{overflow-x:auto;padding:12px 14px;border-radius:8px;background:var(--code-bg);border:1px solid var(--line);font-size:.92em}"
+    'code{font-family:"SF Mono","JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em}'
+    "code:not(pre code){background:var(--code-bg);padding:1px 5px;border-radius:4px}"
+    "pre code{font-size:.96em}"
     ".table-wrap{overflow-x:auto;margin:1em 0}"
     "table{border-collapse:collapse;min-width:100%}"
-    "th,td{border:1px solid #3a3a36;padding:6px 10px;text-align:left;vertical-align:top}"
-    "th{background:#1c1c1a}"
-    "blockquote{margin:1em 0;padding-left:14px;border-left:3px solid #3a3a36;color:#c8c6be}"
+    "th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}"
+    "th{background:var(--code-bg)}"
+    "blockquote{margin:1em 0;padding-left:14px;border-left:3px solid var(--quote-line);color:var(--muted)}"
     "img{max-width:100%;height:auto}"
 )
 
+_LOOK_BOOT_JS = (
+    '(function(){var p=new URLSearchParams(location.hash.slice(1));'
+    'if(p.get("look")==="clear"||location.hash==="#look=clear")document.documentElement.setAttribute("data-look","clear");'
+    'var fs=parseInt(p.get("fs"),10);'
+    'if(fs>=12&&fs<=24)document.documentElement.style.setProperty("--doc-size",fs+"px");})();'
+)
 
 _ESCAPE_JS = (
     'document.addEventListener("keydown", function(e){\n'
     '  if (e.key === "Escape") {\n'
     '    e.preventDefault();\n'
     '    parent.postMessage({hubKey: "Escape"}, "*");\n'
+    '  }\n'
+    '});\n'
+    'window.addEventListener("message", function(e){\n'
+    '  if (e.source !== parent || !e.data) return;\n'
+    '  if (e.data.hubLook === "clear" || e.data.hubLook === "default") {\n'
+    '    document.documentElement.setAttribute("data-look", e.data.hubLook);\n'
+    '  }\n'
+    '  if (typeof e.data.hubFontSize === "number" && e.data.hubFontSize >= 12 && e.data.hubFontSize <= 24) {\n'
+    '    document.documentElement.style.setProperty("--doc-size", e.data.hubFontSize + "px");\n'
     '  }\n'
     '});\n'
 )
@@ -171,10 +192,10 @@ def _render_markdown_html(src_path: Path, stage_dir: Path | None = None) -> str:
         "<!doctype html>\n<html lang=\"vi\">\n<head>\n"
         "<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        f"<script>{_LOOK_BOOT_JS}\n{_markdown_it_js()}</script>\n"
         f"<style>{_DOC_CSS}</style>\n"
         "</head>\n<body>\n"
         "<main id=\"doc\" class=\"doc\"></main>\n"
-        f"<script>{_markdown_it_js()}</script>\n"
         f"<script>\n{_ESCAPE_JS}(function(){{\n"
         f"  const src = {escaped_json};\n"
         "  const md = window.markdownit({ html: false, linkify: true });\n"
@@ -202,6 +223,7 @@ def _render_text_html(src_path: Path) -> str:
         "<!doctype html>\n<html lang=\"vi\">\n<head>\n"
         "<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        f"<script>{_LOOK_BOOT_JS}</script>\n"
         f"<style>{_DOC_CSS}</style>\n"
         "</head>\n<body>\n"
         f"<main class=\"doc\"><pre>{html.escape(text)}</pre></main>\n"

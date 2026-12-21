@@ -82,6 +82,27 @@ def _remap_path(path: str, pairs: list[tuple[str, str]]) -> str:
     return path
 
 
+def _remap_files(items: list[dict], pairs: list[tuple[str, str]]) -> list[dict]:
+    latest: dict[str, str] = {}
+    for f in items:
+        p = _remap_path(f["path"], pairs)
+        if f["at"] >= latest.get(p, ""):
+            latest[p] = f["at"]
+    return [{"path": p, "at": a} for p, a in latest.items()]
+
+
+def _format_file(f: dict, home: Path, proj: str, old_map: dict[str, str]) -> dict:
+    p = f["path"]
+    return {
+        "path": p,
+        "short": _short_path(p, home),
+        "at": f["at"],
+        "project": rules.folder_project(p, home) or proj,
+        "old": old_map.get(p, ""),
+        "draft": rules.is_draft(p),
+    }
+
+
 def build_data(home: Path) -> dict:
     """Scan logs, apply rules and user overrides, and return the Data contract dict."""
     raw_sessions, warnings = scan.scan_all(home, cache_path=store.data_dir(home) / "cache.json")
@@ -89,12 +110,9 @@ def build_data(home: Path) -> dict:
     pairs = _load_path_map(home)
     if pairs:
         for s in raw_sessions:
-            latest: dict[str, str] = {}
-            for f in s["files"]:
-                p = _remap_path(f["path"], pairs)
-                if f["at"] >= latest.get(p, ""):
-                    latest[p] = f["at"]
-            s["files"] = [{"path": p, "at": a} for p, a in latest.items()]
+            s["files"] = _remap_files(s["files"], pairs)
+            if s.get("last_files"):
+                s["last_files"] = _remap_files(s["last_files"], pairs)
     try:
         tree = tree_groups(home)
     except Exception as e:
@@ -129,17 +147,10 @@ def build_data(home: Path) -> dict:
             seen_projects.add(proj)
             projects.append(proj)
 
-        files = [
-            {
-                "path": f["path"],
-                "short": _short_path(f["path"], home),
-                "at": f["at"],
-                "project": rules.folder_project(f["path"], home) or proj,
-                "old": old_map.get(f["path"], ""),
-                "draft": rules.is_draft(f["path"]),
-            }
-            for f in s["files"]
-        ]
+        files = [_format_file(f, home, proj, old_map) for f in s["files"]]
+        last_files = [_format_file(f, home, proj, old_map) for f in (s.get("last_files") or ())]
+        last_files.sort(key=lambda f: f["at"], reverse=True)
+        last_files.sort(key=lambda f: bool(f["old"]))
         urls = [{"url": _mask_urls_in_text(u["url"]), "at": u["at"]} for u in s["urls"]]
         sessions.append({
             "id": sid,
@@ -157,6 +168,8 @@ def build_data(home: Path) -> dict:
             "last": _mask_urls_in_text(s["last"]),
             "brief_tokens": s["brief_tokens"],
             "full_tokens": s["full_tokens"],
+            "running": bool(s.get("running", False)),
+            "last_files": last_files,
             "files": files,
             "urls": urls,
         })
